@@ -24,12 +24,12 @@ jobs:
     name: Build signed APKs
     runs-on: ubuntu-latest
     # forks never get the keys, and a build without them would be signed with a throwaway one
-    if: github.repository == 'realidkroo/Mochy-Music'
+    if: github.repository == 'Phan-Viet-Hung/Mochy-Music'
     env:
       TAG: ${{ github.event.inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
       BUILD: ${{ github.event.inputs.build || 'release-arm64' }}
       # sha-256 of mochy's release certificate; the 8.5.x updater only hands over to an apk signed with exactly this
-      RELEASE_CERT_SHA256: 76660fe9afde54a5850c1ea32753d3d49e9f5667dc7af09feaa1fd823de7da6a
+      RELEASE_CERT_SHA256: 0f18f47b7cb13925ebbc19bf95522576420949aac78168a1430088dc0919d3d6
       # the debug key from the dev mac, so these debug builds install over the ones built there
       DEBUG_CERT_SHA256: a0ed962891984c29e8b7cbc06349795841d52ab20c93ae2d5adf118384bb1ba2
     steps:
@@ -188,7 +188,7 @@ jobs:
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" out/* --clobber
           else
-            gh release create "$TAG" out/* --draft --title "Mochy $VERSION" --notes "Mochy $VERSION"
+            gh release create "$TAG" out/* --title "Mochy $VERSION" --notes "Mochy $VERSION"
           fi
 
       - name: Remove the keys from the runner
