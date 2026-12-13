@@ -1647,6 +1647,29 @@ class MainActivity : ComponentActivity() {
         return true
     }
 
+    /** TikTok links shared to Mochy via Share sheet are downloaded and added to the TikTok playlist. */
+    private fun importSharedTikTok(intent: Intent, navController: NavHostController): Boolean {
+        if (intent.action != Intent.ACTION_SEND) return false
+        val rawText = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return false
+        if (com.mochyy.mochymusic.tiktok.TikTokImporter.extractTikTokUrl(rawText) == null) return false
+        intent.action = null
+        intent.removeExtra(Intent.EXTRA_TEXT)
+        com.mochyy.mochymusic.ui.component.TopToaster.show("Đang tải video TikTok...")
+        lifecycle.coroutineScope.launch {
+            com.mochyy.mochymusic.tiktok.TikTokImporter
+                .importFromTikTok(applicationContext, database, rawText)
+                .onSuccess { title ->
+                    com.mochyy.mochymusic.ui.component.TopToaster.show("Đã thêm vào TikTok: $title")
+                    navController.navigate("local_playlist/${com.mochyy.mochymusic.tiktok.TikTokImporter.TIKTOK_PLAYLIST_ID}")
+                }
+                .onFailure { err ->
+                    reportException(err)
+                    com.mochyy.mochymusic.ui.component.TopToaster.show("Lỗi tải TikTok: ${err.message ?: "Không xác định"}")
+                }
+        }
+        return true
+    }
+
     private fun handleDeepLinkIntent(intent: Intent, navController: NavHostController) {
         // the device link's notification opens its sheet
         if (intent.action == com.mochyy.mochymusic.link.phone.PhoneLinkService.ActionOpenTvLink) {
@@ -1655,6 +1678,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (importSharedAudio(intent)) return
+        if (importSharedTikTok(intent, navController)) return
         val uri = intent.data ?: intent.extras?.getString(Intent.EXTRA_TEXT)?.toUri() ?: return
         intent.data = null
         intent.removeExtra(Intent.EXTRA_TEXT)
