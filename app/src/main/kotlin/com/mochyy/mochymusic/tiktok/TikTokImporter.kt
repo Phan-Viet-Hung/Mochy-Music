@@ -173,6 +173,8 @@ object TikTokImporter {
 
         val batch = BatchResult(results)
         runCatching { cleanupOrphanFiles(context, database) }
+        // keep one small json of the links up to date, so a reinstall can re-import them
+        runCatching { TikTokFiles.backupLinks(context, database, "mochy-tiktok-links.json") }
         TikTokImportNotifier.finished(context, batch)
         batch
     }

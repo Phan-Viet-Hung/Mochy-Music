@@ -94,7 +94,11 @@ object TikTokFiles {
     }
 
     /** a json of every imported link that still has a song, so a reinstall can bring them back */
-    suspend fun backupLinks(context: Context, database: MusicDatabase): Result<String> =
+    suspend fun backupLinks(
+        context: Context,
+        database: MusicDatabase,
+        name: String = "mochy-tiktok-links-${System.currentTimeMillis()}.json",
+    ): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val prefs = context.getSharedPreferences("tiktok_import", Context.MODE_PRIVATE)
@@ -120,7 +124,6 @@ object TikTokFiles {
                     put("count", items.length())
                     put("items", items)
                 }
-                val name = "mochy-tiktok-links-${System.currentTimeMillis()}.json"
                 writeDownload(context, name, root.toString(2))
             }
         }
