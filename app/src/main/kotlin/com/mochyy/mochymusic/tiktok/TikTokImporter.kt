@@ -187,7 +187,7 @@ object TikTokImporter {
     ): ItemResult {
         val metadata = fetchTikTokMetadata(url)
         val songId = "TIKTOK_${metadata.videoId}"
-        val existing = database.song(songId).first()
+        val existing = database.song(songId).first()?.song
 
         // already here: tell the caller instead of downloading the same video again
         if (existing != null && !forceRedownload) {
@@ -354,7 +354,7 @@ object TikTokImporter {
                 continue
             }
             val base = file.name.substringBeforeLast('.')
-            val song = database.song("TIKTOK_$base").first()
+            val song = database.song("TIKTOK_$base").first()?.song
             val referenced = song != null &&
                 (
                     song.localUri?.endsWith("/${file.name}") == true ||

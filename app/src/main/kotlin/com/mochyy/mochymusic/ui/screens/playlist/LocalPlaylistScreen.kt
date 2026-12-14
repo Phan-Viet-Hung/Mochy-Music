@@ -210,6 +210,7 @@ fun LocalPlaylistScreen(
     var duplicateTikTokSongId by remember { mutableStateOf<String?>(null) }
     var duplicateTikTokTitle by remember { mutableStateOf("") }
     var duplicateTikTokUrl by remember { mutableStateOf("") }
+    val playerBottomSheet = com.mochyy.mochymusic.ui.component.LocalPlayerBottomSheetState.current
     val isTikTokPlaylist = remember(viewModel.playlistId, playlist?.playlist?.name) {
         com.mochyy.mochymusic.tiktok.TikTokImporter.isTikTokPlaylist(viewModel.playlistId, playlist?.playlist?.name)
     }
@@ -1319,11 +1320,11 @@ fun LocalPlaylistScreen(
                             if (song != null) {
                                 playerConnection.playQueue(
                                     ListQueue(
-                                        title = song.title,
+                                        title = song.song.title,
                                         items = listOf(song.toMediaItem()),
                                     ),
                                 )
-                                com.mochyy.mochymusic.ui.component.LocalPlayerBottomSheetState.current?.expandSoft()
+                                playerBottomSheet?.expandSoft()
                             }
                         }
                     },
@@ -1374,7 +1375,7 @@ private fun TikTokActionRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = onClick)
+            .clickable(onClick = onClick)
             .padding(start = 36.dp, end = 24.dp, top = 9.dp, bottom = 9.dp),
     ) {
         Box(

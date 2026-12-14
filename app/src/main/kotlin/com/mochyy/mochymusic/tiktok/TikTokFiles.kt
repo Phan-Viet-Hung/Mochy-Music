@@ -105,7 +105,7 @@ object TikTokFiles {
                     .sorted()
                     .forEach { songId ->
                         val url = prefs.getString("url_$songId", null) ?: return@forEach
-                        val song = database.song(songId).first()
+                        val song = database.song(songId).first()?.song
                         items.put(
                             JSONObject().apply {
                                 put("songId", songId)
