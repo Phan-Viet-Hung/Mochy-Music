@@ -90,7 +90,7 @@ fun TikTokImportDialog(
         }
     }
 
-    fun import(raw: String, forceRedownload: Boolean = false) {
+    fun startImport(raw: String, forceRedownload: Boolean = false) {
         if (importing) return
         importing = true
         done = 0
@@ -310,11 +310,12 @@ fun TikTokImportDialog(
                     Spacer(Modifier.width(8.dp))
                     Button(
                         enabled = !importing && links.isNotEmpty(),
-                        onClick = { import(input) },
+                        onClick = { startImport(input) },
                     ) {
                         Text(
                             when {
                                 importing -> if (total > 0) "Đang tải $done/$total" else "Đang tải..."
+                                results.isNotEmpty() && links.isEmpty() -> "Đã xong"
                                 results.isNotEmpty() -> "Tải lại ${links.size} link lỗi"
                                 links.size > 1 -> "Tải ${links.size} video"
                                 else -> "Tải về"
