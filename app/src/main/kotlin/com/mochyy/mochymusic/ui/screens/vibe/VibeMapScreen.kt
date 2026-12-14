@@ -557,7 +557,7 @@ private fun SongPanel(star: VibeStar, onPlay: () -> Unit) {
                 }
             }
             Spacer(Modifier.width(10.dp))
-            PlayButton(accent = star.mood.accent(), onClick = onPlay)
+            PlayButton(accent = star.mood.accent(), label = stringResource(R.string.vibemap_play_song), onClick = onPlay)
         }
     }
 }
@@ -594,7 +594,7 @@ private fun MoodPanel(mood: VibeMood, count: Int, covers: List<String?>, onPlay:
                     fontSize = 11.5.sp,
                 )
             }
-            PlayButton(accent = mood.accent(), onClick = onPlay, enabled = count > 0)
+            PlayButton(accent = mood.accent(), label = stringResource(R.string.vibemap_play_region), onClick = onPlay, enabled = count > 0)
         }
     }
 }
@@ -644,7 +644,7 @@ private fun PanelShell(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun PlayButton(accent: Color, onClick: () -> Unit, enabled: Boolean = true) {
+private fun PlayButton(accent: Color, label: String, onClick: () -> Unit, enabled: Boolean = true) {
     Row(
         modifier = Modifier
             .clip(CircleShape)
@@ -665,7 +665,7 @@ private fun PlayButton(accent: Color, onClick: () -> Unit, enabled: Boolean = tr
         )
         Spacer(Modifier.width(6.dp))
         Text(
-            text = stringResource(R.string.vibemap_play_region),
+            text = label,
             color = Color(0xFF07060F),
             fontFamily = InterFontFamily,
             fontWeight = FontWeight.Bold,

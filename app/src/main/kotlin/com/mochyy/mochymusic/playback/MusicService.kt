@@ -2683,6 +2683,10 @@ class MusicService :
         if (!persistShuffleAcrossQueues || listQueue?.disableShuffle == true) {
             player.shuffleModeEnabled = false
         }
+        // the station's order is the dj's: a shuffle would undo its pacing and artist spacing
+        if (personalRadio != null) {
+            player.shuffleModeEnabled = false
+        }
 
         originalQueueSize = 0
         if (queue.preloadItem != null && !blend) {
@@ -2986,8 +2990,8 @@ class MusicService :
 
     /** Returns the next batch of songs and whether they came from the infinite queue, or null if there's nothing to add. */
     private suspend fun loadMoreQueueItems(): Pair<List<MediaItem>, Boolean>? {
-        // a queue's next page and the infinite queue are both online
-        if (com.mochyy.mochymusic.utils.OfflineMode.isOn) return null
+        // a queue's next page and the infinite queue are both online, except the personal station, which picks from the library on the phone
+        if (com.mochyy.mochymusic.utils.OfflineMode.isOn && currentQueue !is PersonalRadioQueue) return null
         val hideExplicit = dataStore.get(HideExplicitKey, false)
         val hideVideos = dataStore.get(HideVideoSongsKey, false)
 
@@ -2999,6 +3003,8 @@ class MusicService :
                 .filterExplicit(hideExplicit)
             val page = rawPage.filterVideoSongs(hideVideos).ifEmpty { rawPage }
             if (page.isNotEmpty()) return page to false
+            // the station only plays the library; if it truly has nothing left, don't hand it to the online radio
+            if (queue is PersonalRadioQueue) return null
         }
 
         if (!keepsFindingMore() || player.repeatMode != REPEAT_MODE_OFF) return null

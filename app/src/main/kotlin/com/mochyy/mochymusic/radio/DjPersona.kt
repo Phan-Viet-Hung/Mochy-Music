@@ -178,7 +178,7 @@ class RadioPicker(
             .take(TopChoices)
         if (ranked.isEmpty()) return null
         // pick among the best few by rank, so a station never sounds like the same sorted list twice
-        val total = ranked.indices.sumOf { (TopChoices - it).toFloat() }.toFloat()
+        val total = ranked.indices.sumOf { (TopChoices - it).toDouble() }.toFloat()
         var roll = Random.nextFloat() * total
         for ((index, pair) in ranked.withIndex()) {
             roll -= (TopChoices - index).toFloat()

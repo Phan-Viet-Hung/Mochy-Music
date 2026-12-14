@@ -53,13 +53,23 @@ class PersonalRadioQueue(
     override fun hasNextPage(): Boolean = !exhausted
 
     override suspend fun nextPage(): List<MediaItem> = withContext(Dispatchers.IO) {
-        val activePicker = picker ?: run {
+        var activePicker = picker ?: run {
             val songs = runCatching { database.songsByRowIdAsc().first() }.getOrDefault(emptyList())
             if (songs.isEmpty()) return@withContext emptyList()
             val recent = recentListening()
             RadioPicker(songs, vibes, config, recent.first, recent.second).also { picker = it }
         }
-        val picked = activePicker.next(PageSize)
+        var picked = activePicker.next(PageSize)
+        if (picked.isEmpty()) {
+            // the dj has played through the library: start a new pass from today's listening instead of stopping the station
+            val songs = runCatching { database.songsByRowIdAsc().first() }.getOrDefault(emptyList())
+            if (songs.isEmpty()) return@withContext emptyList()
+            val recent = recentListening()
+            activePicker = RadioPicker(songs, vibes, config, recent.first, recent.second)
+            picker = activePicker
+            queued.clear()
+            picked = activePicker.next(PageSize)
+        }
         if (picked.isEmpty()) {
             exhausted = true
             return@withContext emptyList()
@@ -76,7 +86,7 @@ class PersonalRadioQueue(
     private fun stationTitle(): String = "Đài của ${config.persona.displayName}"
 
     /** Songs played very recently are skipped, and the newer a play is the less it wants to come back. */
-    private fun recentListening(): Pair<Set<String>, Map<String, Int>> {
+    private suspend fun recentListening(): Pair<Set<String>, Map<String, Int>> {
         val events = runCatching { database.recentEvents(80).first() }.getOrDefault(emptyList())
         val now = LocalDateTime.now()
         val excluded = HashSet<String>()

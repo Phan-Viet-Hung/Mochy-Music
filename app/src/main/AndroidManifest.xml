@@ -58,6 +58,10 @@
         <intent>
             <action android:name="android.media.action.DISPLAY_AUDIO_EFFECT_CONTROL_PANEL" />
         </intent>
+        <!-- the personal station's dj speaks through the phone's text-to-speech engine -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
         <!-- source modules installed as their own app (modules/SourceModules.kt) -->
         <intent>
             <action android:name="com.mochyy.mochymusic.SOURCE_MODULE" />
