@@ -500,6 +500,26 @@ class PlayerConnection(
     fun cachedTrackBpm(mediaId: String): Int? =
         service.cachedTrackBpm(mediaId)
 
+    /** Reads a short head of the song for the vibe map; cached results return straight away. */
+    suspend fun analyzeVibe(item: MediaItem): com.mochyy.mochymusic.vibe.VibePoint? = service.analyzeVibe(item)
+
+    fun cachedVibe(mediaId: String): com.mochyy.mochymusic.vibe.VibePoint? = service.cachedVibe(mediaId)
+
+    suspend fun cachedVibes(mediaIds: List<String>): Map<String, com.mochyy.mochymusic.vibe.VibePoint> =
+        service.cachedVibes(mediaIds)
+
+    /** Starts or continues a library scan in the service; the map screen only watches it. */
+    fun startVibeScan(items: List<MediaItem>): Boolean = service.startVibeScan(items)
+
+    fun cancelVibeScan() = service.cancelVibeScan()
+
+    val vibeScan: StateFlow<com.mochyy.mochymusic.vibe.VibeScanProgress?> get() = service.vibeScan
+
+    /** The dj's last spoken line, for the station screen's bubble. */
+    val djLine: StateFlow<String?> get() = service.djLine
+
+    val personalRadioActive: StateFlow<Boolean> get() = service.personalRadioActive
+
     suspend fun fetchLyricsForMixIt(item: MediaItem): String? = service.fetchLyricsForMixIt(item)
 
     fun notifyMixItChanged(playlistId: String) = service.notifyMixItChanged(playlistId)

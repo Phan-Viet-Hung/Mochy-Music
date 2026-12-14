@@ -52,6 +52,7 @@ import com.mochyy.mochymusic.ui.screens.profiles.rememberProfilePopupAnchor
 import com.mochyy.mochymusic.ui.screens.search.SearchAvatar
 import com.mochyy.mochymusic.ui.screens.search.SearchHorizontalPadding
 import com.mochyy.mochymusic.ui.screens.search.rememberCollapseProgress
+import com.mochyy.mochymusic.ui.screens.vibe.VibeRadioBanner
 import com.mochyy.mochymusic.ui.screens.settings.importsync.ImportProgressRoute
 import com.mochyy.mochymusic.utils.rememberPreference
 import com.mochyy.mochymusic.viewmodels.HistoryViewModel
@@ -420,6 +421,15 @@ private fun LazyListScope.libraryAllTab(
                 LibraryCardEntry(stringResource(R.string.albums), albums, albumCovers, { navController.navigate("library/albums") }),
                 LibraryCardEntry(stringResource(R.string.artists), artists, artistCovers, { navController.navigate("library/artists") }, roundCovers = true),
             ),
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+    }
+
+    item(key = "vibe_radio") {
+        VibeRadioBanner(
+            onOpenVibeMap = { navController.navigate("vibe_map") },
+            onOpenRadio = { navController.navigate("my_radio") },
+            modifier = Modifier.padding(horizontal = SearchHorizontalPadding),
         )
         Spacer(modifier = Modifier.height(10.dp))
     }

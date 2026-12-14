@@ -228,6 +228,11 @@ import com.mochyy.mochymusic.playback.audio.pass.clearPassBlockers
 import com.mochyy.mochymusic.playback.audio.pass.PassBlockersBefore
 import com.mochyy.mochymusic.playback.audio.pass.restorePassBlockers
 import com.mochyy.mochymusic.playback.audio.pass.passBlockersOf
+import com.mochyy.mochymusic.playback.radio.DjVoice
+import com.mochyy.mochymusic.radio.PersonalRadioQueue
+import com.mochyy.mochymusic.vibe.VibePoint
+import com.mochyy.mochymusic.vibe.VibeRepository
+import com.mochyy.mochymusic.vibe.VibeScanProgress
 import com.mochyy.mochymusic.constants.MusicHapticsEnabledKey
 import com.mochyy.mochymusic.constants.MusicHapticsSensitivityKey
 import com.mochyy.mochymusic.constants.HapticSensitivity
@@ -619,6 +624,27 @@ class MusicService :
         crossmixAnalysisInit = true
         CrossmixAnalysisRepository(applicationContext) { createDataSourceFactory() }
     }
+    // the vibe map's cheap reads, kept apart from crossmix's full transition analyses
+    private var vibeRepositoryInit = false
+    private val vibeRepository by lazy {
+        vibeRepositoryInit = true
+        VibeRepository(applicationContext) { createDataSourceFactory() }
+    }
+    // the virtual dj behind the personal station: its voice, the line it last said, and the music held under it
+    private var djVoiceInit = false
+    private val djVoice by lazy {
+        djVoiceInit = true
+        DjVoice(applicationContext)
+    }
+    private val djLineState = MutableStateFlow<String?>(null)
+    val djLine: StateFlow<String?> = djLineState.asStateFlow()
+    private val personalRadioState = MutableStateFlow(false)
+    val personalRadioActive: StateFlow<Boolean> = personalRadioState.asStateFlow()
+    private var djSongsSinceTalk = 0
+    private var djLastAnnouncedId: String? = null
+    private var djLineJob: Job? = null
+    private var djSpeechGeneration = 0
+    @Volatile private var djDuck = 1f
     // the stream info sheet's audio analysis; nothing is made until someone opens it
     private var audioAnalysisInit = false
     val audioAnalysis by lazy {
@@ -717,6 +743,144 @@ class MusicService :
 
     fun cachedTrackBpm(mediaId: String): Int? =
         crossmixAnalysisRepository.cachedReliableBpm(mediaId)
+
+    /** Reads the first stretch of a song into a small vibe point for the map and the radio. */
+    suspend fun analyzeVibe(item: MediaItem): VibePoint? = vibeRepository.analyze(item)
+
+    fun cachedVibe(mediaId: String): VibePoint? = vibeRepository.cached(mediaId)
+
+    suspend fun cachedVibes(mediaIds: List<String>): Map<String, VibePoint> = withContext(Dispatchers.IO) {
+        vibeRepository.cachedAll(mediaIds)
+    }
+
+    // the map can be left while a scan runs: the work belongs to the service, not the screen, and its stars stream out here
+    private val vibeScanState = MutableStateFlow<VibeScanProgress?>(null)
+    val vibeScan: StateFlow<VibeScanProgress?> = vibeScanState.asStateFlow()
+    private var vibeScanJob: Job? = null
+
+    fun startVibeScan(items: List<MediaItem>): Boolean {
+        if (vibeScanJob?.isActive == true) return false
+        val targets = items.filter { it.mediaId.isNotBlank() }
+        if (targets.isEmpty()) return false
+        vibeScanState.value = VibeScanProgress(done = 0, total = targets.size, active = true)
+        vibeScanJob = scope.launch {
+            val results = LinkedHashMap<String, VibePoint>(targets.size)
+            var done = 0
+            try {
+                for (item in targets) {
+                    val point = runCatching { vibeRepository.analyze(item) }.getOrNull()
+                    if (point != null) results[item.mediaId] = point
+                    done++
+                    vibeScanState.value = VibeScanProgress(
+                        done = done,
+                        total = targets.size,
+                        active = true,
+                        results = LinkedHashMap(results),
+                    )
+                }
+            } finally {
+                vibeScanState.value = VibeScanProgress(
+                    done = done,
+                    total = targets.size,
+                    active = false,
+                    results = LinkedHashMap(results),
+                )
+            }
+        }
+        return true
+    }
+
+    fun cancelVibeScan() {
+        vibeScanJob?.cancel()
+        vibeScanJob = null
+        vibeScanState.value = vibeScanState.value?.copy(active = false)
+    }
+
+    private fun prepareDj(radio: PersonalRadioQueue) {
+        personalRadioState.value = true
+        djLineJob?.cancel()
+        djLineState.value = null
+        djSongsSinceTalk = 0
+        djLastAnnouncedId = null
+        // starting a new run cuts off a line still being read for the old one
+        djSpeechGeneration++
+        if (djVoiceInit) djVoice.stop()
+        setDjDuck(false)
+        if (radio.config.chattiness.level > 0) djVoice.prepare()
+    }
+
+    private fun stopDj() {
+        personalRadioState.value = false
+        djLineJob?.cancel()
+        djLineJob = null
+        djLineState.value = null
+        djSongsSinceTalk = 0
+        djLastAnnouncedId = null
+        djSpeechGeneration++
+        if (djVoiceInit) djVoice.stop()
+        setDjDuck(false)
+    }
+
+    private fun setDjDuck(ducked: Boolean) {
+        val target = if (ducked) 0.16f else 1f
+        if (djDuck == target) return
+        djDuck = target
+        if (playerInitialized.value) runCatching { player.volume = targetVolume() }
+    }
+
+    private fun publishDjLine(line: String) {
+        djLineState.value = line
+        djLineJob?.cancel()
+        djLineJob = scope.launch {
+            delay(14_000L)
+            djLineState.value = null
+        }
+    }
+
+    /** A song just started on the personal station: maybe let the dj say something over its intro. */
+    private fun maybeDjTalk(item: MediaItem) {
+        val radio = currentQueue as? PersonalRadioQueue ?: return
+        val chat = radio.config.chattiness
+        if (chat.level == 0) return
+        val mediaId = item.mediaId
+        if (mediaId.isBlank() || mediaId == djLastAnnouncedId) return
+        djSongsSinceTalk++
+        if (djSongsSinceTalk < chat.songGap) return
+        if (kotlin.random.Random.nextFloat() > chat.chance) return
+        djLastAnnouncedId = mediaId
+        djSongsSinceTalk = 0
+
+        val metadata = item.metadata ?: return
+        val artist = metadata.artists.joinToString { it.name }
+        val bpm = if (crossmixAnalysisInit) crossmixAnalysisRepository.cached(mediaId)?.bpm?.toInt() else null
+        val line = radio.lineFor(metadata.title, artist, bpm)
+        publishDjLine(line)
+
+        val generation = ++djSpeechGeneration
+        scope.launch {
+            // let the song establish itself first, then duck it under the voice
+            delay(1_400L)
+            if (generation != djSpeechGeneration) return@launch
+            if (player.currentMediaItem?.mediaId != mediaId) return@launch
+            if (!player.isPlaying || !hasAudioFocus || isMuted.value) return@launch
+            if (isCrossfading || transport.isFading) return@launch
+            setDjDuck(true)
+            val started = djVoice.speak(
+                line,
+                radio.config.persona.talkPitch,
+                radio.config.persona.talkRate,
+            ) { setDjDuck(false) }
+            if (!started) {
+                setDjDuck(false)
+                return@launch
+            }
+            // a broken tts callback must not leave the music held down for the rest of the song
+            scope.launch {
+                delay(25_000L)
+                if (generation == djSpeechGeneration) setDjDuck(false)
+            }
+        }
+    }
 
     suspend fun fetchLyricsForMixIt(item: MediaItem): String? = withContext(Dispatchers.IO) {
         val stored = runCatching { database.lyrics(item.mediaId).first() }.getOrNull()?.takeIf { it.stillStands() }
@@ -1038,6 +1202,7 @@ class MusicService :
         _playingFrom.update { all -> all.filterKeys { it in keepIds } }
         playerCrossmixProcessors.values.forEach { it.releaseIdleBuffers() }
         if (crossmixAnalysisInit) crossmixAnalysisRepository.trimMemory()
+        if (vibeRepositoryInit) vibeRepository.trimMemory()
         if (audioAnalysisInit) audioAnalysis.trimMemory()
         scope.launch { widgetManager.trimMemory(isPlaying = player.isPlaying) }
     }
@@ -1368,7 +1533,7 @@ class MusicService :
             if (muted) 0f else volume
         }.collectLatest(scope) {
             // fades set the volume themselves each frame scaled by this, setting it mid-blend made the new song jump to full
-            if (!transport.isFading && !isCrossfading) player.volume = it
+            if (!transport.isFading && !isCrossfading) player.volume = it * djDuck
             // guard with crossmixDirectorInit so startup doesn't eagerly boot crossmix when unused
             if (crossmixDirectorInit && crossmixDirector.isTransitioning) fadingPlayer?.volume = it
         }
@@ -1994,11 +2159,11 @@ class MusicService :
         isPausedByVolumeMute = false
     }
 
-    /** the volume the playing song should be at now: the user's, nothing while muted, a fifth while ducked */
+    /** the volume the playing song should be at now: the user's, nothing while muted, a fifth while ducked, a fifth under the dj's voice */
     private fun targetVolume(): Float = when {
         isMuted.value -> 0f
-        !hasAudioFocus && lastAudioFocusState == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> playerVolume.value * 0.2f
-        else -> playerVolume.value
+        !hasAudioFocus && lastAudioFocusState == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> playerVolume.value * 0.2f * djDuck
+        else -> playerVolume.value * djDuck
     }
 
     private fun requestAudioFocus(): Boolean {
@@ -2500,7 +2665,9 @@ class MusicService :
         manual: List<MediaItem> = upcomingManualItems(),
     ) {
         currentQueue = queue
-        radioByChoice = false
+        val personalRadio = queue as? PersonalRadioQueue
+        radioByChoice = personalRadio != null
+        if (personalRadio != null) prepareDj(personalRadio) else stopDj()
         val listQueue = queue as? ListQueue
         if (listQueue?.playlistId != null) {
             // Keep offload off while loading a playlist that may have Mix It enabled so PCM reaches the transition renderer
@@ -2701,9 +2868,9 @@ class MusicService :
         return upcomingAutoplayStart() == player.mediaItemCount
     }
 
-    // more of what you picked, not an album's radio, which is autoplay and waits for its switch
+    // more of what you picked, not an album's radio, which is autoplay and waits for its switch; a station tapped by hand always carries on
     private fun Queue.hasOwnNextPage(): Boolean =
-        !continuesAsRadio && hasNextPage() && dataStore.get(AutoLoadMoreKey, true)
+        hasNextPage() && (isSongRadio || (!continuesAsRadio && dataStore.get(AutoLoadMoreKey, true)))
 
     /** Drops the Autoplay songs still to come, e.g. when infinite queue is switched off. */
     private fun removeUpcomingAutoplay() {
@@ -3542,6 +3709,8 @@ class MusicService :
             }
         }
         previousMediaItemIndex = player.currentMediaItemIndex
+
+        if (mediaItem != null && reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) maybeDjTalk(mediaItem)
 
         mediaItem?.mediaId?.let { announceStreamSource(it) }
         mediaItem?.mediaId?.let { announceMusicVideoAudio(it) }
@@ -5271,6 +5440,10 @@ class MusicService :
         playerEqProcessors.clear()
         playerSpectra.clear()
         if (crossmixAnalysisInit) crossmixAnalysisRepository.release()
+        if (vibeRepositoryInit) vibeRepository.release()
+        if (djVoiceInit) djVoice.release()
+        djLineJob?.cancel()
+        vibeScanJob?.cancel()
         if (audioAnalysisInit) audioAnalysis.release()
         if (videoAudioSyncInit) videoAudioSync.release()
         if (lyricsAutoSyncInit) lyricsAutoSync.release()

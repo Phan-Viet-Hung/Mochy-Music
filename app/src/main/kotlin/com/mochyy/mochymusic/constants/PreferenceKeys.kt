@@ -1507,3 +1507,8 @@ val FontCustomizerConfigKey = stringPreferencesKey("fontCustomizerConfig")
 
 // true = redesigned grid settings layout (default), false = classic list layout
 val SettingsGridViewKey = booleanPreferencesKey("settingsGridView")
+
+// the virtual dj's personality, how often it talks, and how hard it steers the station
+val DjPersonaKey = stringPreferencesKey("djPersona")
+val DjChattinessKey = intPreferencesKey("djChattiness")
+val DjInterventionKey = intPreferencesKey("djIntervention")

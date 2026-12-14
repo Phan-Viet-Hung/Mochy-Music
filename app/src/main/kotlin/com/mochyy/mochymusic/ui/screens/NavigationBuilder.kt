@@ -475,6 +475,14 @@ fun NavGraphBuilder.navigationBuilder(
         com.mochyy.mochymusic.ui.screens.recap.StatsScreen(navController = navController)
     }
 
+    composable("vibe_map") {
+        com.mochyy.mochymusic.ui.screens.vibe.VibeMapScreen(navController = navController)
+    }
+
+    composable("my_radio") {
+        com.mochyy.mochymusic.ui.screens.radio.PersonalRadioScreen(navController = navController)
+    }
+
     composable("cipher_settings") {
         com.mochyy.mochymusic.ui.screens.settings.CipherSettingsScreen(navController = navController)
     }

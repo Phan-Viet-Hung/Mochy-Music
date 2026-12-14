@@ -238,6 +238,18 @@ private fun failureItems(): List<SettingsItem> {
 @Composable
 private fun relatedItems(navController: NavController): List<SettingsItem> = listOf(
     linkItem(
+        key = "Vibe map",
+        title = stringResource(R.string.vibemap_title),
+        icon = painterResource(R.drawable.sparks),
+        onClick = { navController.navigate("vibe_map") },
+    ),
+    linkItem(
+        key = "Personal station",
+        title = stringResource(R.string.myradio_title),
+        icon = painterResource(R.drawable.radio),
+        onClick = { navController.navigate("my_radio") },
+    ),
+    linkItem(
         key = "Transition crossfade",
         title = stringResource(R.string.transition_title),
         icon = painterResource(R.drawable.linear_scale),
