@@ -301,9 +301,11 @@ object TikTokImporter {
     /** puts the empty TikTok playlist in the library once, so the import screen is reachable before any song exists */
     suspend fun seedPlaylistOnce(context: Context, database: MusicDatabase) {
         val prefs = context.getSharedPreferences(PrefsName, Context.MODE_PRIVATE)
-        if (prefs.getBoolean("playlist_seeded", false)) return
+        // v2: the first seed made the playlist but left it un-bookmarked, so the library list hid it; run once more
+        // for anyone who already went through that
+        if (prefs.getBoolean("playlist_seeded_v2", false)) return
         ensurePlaylist(database)
-        prefs.edit().putBoolean("playlist_seeded", true).apply()
+        prefs.edit().putBoolean("playlist_seeded_v2", true).apply()
     }
 
     /** the TikTok playlist is made on the first import and its cover follows the newest song */
@@ -322,16 +324,20 @@ object TikTokImporter {
                     id = TIKTOK_PLAYLIST_ID,
                     name = TIKTOK_PLAYLIST_NAME,
                     thumbnailUrl = thumbnailUri,
+                    // the library's playlist list only reads bookmarked rows, an un-bookmarked TikTok playlist is
+                    // invisible no matter how it was created
+                    bookmarkedAt = LocalDateTime.now(),
                     isLocal = true,
                     isEditable = true,
                     createdAt = LocalDateTime.now(),
                     lastUpdateTime = LocalDateTime.now(),
                 ),
             )
-        } else if (thumbnailUri != null && existing.thumbnailUrl != thumbnailUri) {
+        } else if (existing.bookmarkedAt == null || (thumbnailUri != null && existing.thumbnailUrl != thumbnailUri)) {
             database.update(
                 existing.copy(
-                    thumbnailUrl = thumbnailUri,
+                    thumbnailUrl = thumbnailUri ?: existing.thumbnailUrl,
+                    bookmarkedAt = existing.bookmarkedAt ?: LocalDateTime.now(),
                     lastUpdateTime = LocalDateTime.now(),
                 ),
             )
