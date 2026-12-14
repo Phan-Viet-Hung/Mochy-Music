@@ -128,6 +128,19 @@ object TikTokFiles {
             }
         }
 
+    /** the links out of a backup file, ready to hand back to the importer */
+    fun linksFromBackup(json: String): List<String> = runCatching {
+        val items = JSONObject(json).optJSONArray("items") ?: return emptyList()
+        buildList {
+            for (index in 0 until items.length()) {
+                items.optJSONObject(index)
+                    ?.optString("url")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(::add)
+            }
+        }
+    }.getOrDefault(emptyList())
+
     private fun writeDownload(context: Context, name: String, text: String): String {
         val direct = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), name)
         if (runCatching { direct.writeText(text) }.isSuccess) return direct.absolutePath

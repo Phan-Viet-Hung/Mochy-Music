@@ -274,6 +274,40 @@ fun LocalPlaylistScreen(
     }
 
     val coroutineScope = rememberCoroutineScope()
+    // re-importing after a reinstall: pick the json the backup row wrote, bring every link back
+    val tikTokBackupPicker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        coroutineScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull()
+            }
+            val links = text
+                ?.let { com.mochyy.mochymusic.tiktok.TikTokFiles.linksFromBackup(it) }
+                .orEmpty()
+            if (links.isEmpty()) {
+                com.mochyy.mochymusic.ui.component.TopToaster.show("File này không có link TikTok nào")
+                return@launch
+            }
+            isImportingTikTok = true
+            tikTokProgress = "Đang nhập ${links.size} link..."
+            val result = com.mochyy.mochymusic.tiktok.TikTokImporter.importBatch(
+                context = context,
+                database = database,
+                rawInput = links.joinToString("\n"),
+                targetPlaylistId = viewModel.playlistId,
+                audioOnly = tikTokAudioOnly,
+            )
+            isImportingTikTok = false
+            tikTokProgress = ""
+            com.mochyy.mochymusic.ui.component.TopToaster.show(
+                com.mochyy.mochymusic.tiktok.TikTokImporter.summary(result),
+            )
+        }
+    }
     val snackbarHostState = remember { SnackbarHostState() }
     val revealSeen = rememberRevealSeenState()
 
@@ -1052,6 +1086,13 @@ fun LocalPlaylistScreen(
                                     }
                             }
                         },
+                    )
+                }
+                item(key = "restore_tiktok_row") {
+                    TikTokActionRow(
+                        iconRes = R.drawable.history,
+                        label = "Nhập từ file sao lưu",
+                        onClick = { tikTokBackupPicker.launch(arrayOf("*/*")) },
                     )
                 }
             }
