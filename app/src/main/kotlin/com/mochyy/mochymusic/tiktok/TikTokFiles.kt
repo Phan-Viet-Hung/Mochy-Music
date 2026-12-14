@@ -33,7 +33,7 @@ object TikTokFiles {
             var failed = 0
             var location = "Music/TikTok"
             for (entry in songs) {
-                val localUri = entry.song.localUri ?: continue
+                val localUri = entry.song.song.localUri ?: continue
                 val source = File(Uri.parse(localUri).path ?: continue)
                 if (!source.exists() || source.length() == 0L) {
                     failed++
