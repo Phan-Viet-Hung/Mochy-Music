@@ -72,10 +72,14 @@ class VibeRepository(
     suspend fun analyze(item: MediaItem, headMs: Long = DefaultHeadMs): VibePoint? {
         val uri = item.localConfiguration?.uri ?: return null
         val mediaId = item.mediaId.ifBlank { uri.toString() }
-        cached(mediaId)?.let { return it }
-        return withContext(Dispatchers.IO) {
+        memory.get(mediaId)?.let { return it }
+        withContext(Dispatchers.IO) {
             read(mediaId)
-        }?.also { memory.put(mediaId, it) } ?: withContext(dispatcher) {
+        }?.let {
+            memory.put(mediaId, it)
+            return it
+        }
+        return withContext(dispatcher) {
             val point = runCatching {
                 withTimeoutOrNull(TimeoutMs) {
                     decode(uri, mediaId, headMs)
