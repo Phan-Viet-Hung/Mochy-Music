@@ -221,6 +221,31 @@ fun LocalPlaylistScreen(
             }
         }
     }
+    // the quick settings tile asks for the link box and pre-fills it from the clipboard
+    val tikTokImportRequests by com.mochyy.mochymusic.tiktok.TikTokImportRequest.requests.collectAsState()
+    var handledTikTokRequest by remember { mutableStateOf(0L) }
+    LaunchedEffect(tikTokImportRequests, isTikTokPlaylist) {
+        if (isTikTokPlaylist && tikTokImportRequests > handledTikTokRequest) {
+            handledTikTokRequest = tikTokImportRequests
+            val clip = runCatching {
+                (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                    as? android.content.ClipboardManager)
+                    ?.primaryClip
+                    ?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)
+                    ?.coerceToText(context)
+                    ?.toString()
+            }.getOrNull()
+            tikTokUrlInput = if (clip != null &&
+                com.mochyy.mochymusic.tiktok.TikTokImporter.extractTikTokUrl(clip) != null
+            ) {
+                clip
+            } else {
+                ""
+            }
+            showTikTokDialog = true
+        }
+    }
     var isMixItMode by rememberSaveable { mutableStateOf(viewModel.startInMixIt) }
     val (accountName) = rememberPreference(AccountNameKey, "")
     val (profilePicUri) = rememberPreference(ProfilePicUriKey, "")
@@ -990,6 +1015,44 @@ fun LocalPlaylistScreen(
                         )
                     }
                 }
+                item(key = "export_tiktok_row") {
+                    TikTokActionRow(
+                        iconRes = R.drawable.download,
+                        label = "Xuất nhạc ra thẻ nhớ",
+                        onClick = {
+                            coroutineScope.launch {
+                                val result = com.mochyy.mochymusic.tiktok.TikTokFiles.exportAll(context, database)
+                                val message = when {
+                                    result.exported == 0 && result.failed > 0 ->
+                                        "Không xuất được bài nào (${result.failed} lỗi)"
+                                    result.failed > 0 ->
+                                        "Đã xuất ${result.exported} bài, ${result.failed} lỗi → ${result.location}"
+                                    else -> "Đã xuất ${result.exported} bài vào ${result.location}"
+                                }
+                                com.mochyy.mochymusic.ui.component.TopToaster.show(message)
+                            }
+                        },
+                    )
+                }
+                item(key = "backup_tiktok_row") {
+                    TikTokActionRow(
+                        iconRes = R.drawable.ios_share,
+                        label = "Sao lưu danh sách link",
+                        onClick = {
+                            coroutineScope.launch {
+                                com.mochyy.mochymusic.tiktok.TikTokFiles.backupLinks(context, database)
+                                    .onSuccess {
+                                        com.mochyy.mochymusic.ui.component.TopToaster.show("Đã lưu danh sách link: $it")
+                                    }
+                                    .onFailure {
+                                        com.mochyy.mochymusic.ui.component.TopToaster.show(
+                                            "Không lưu được danh sách: ${it.message ?: "lỗi không xác định"}",
+                                        )
+                                    }
+                            }
+                        },
+                    )
+                }
             }
         }
 
@@ -1297,6 +1360,43 @@ fun LocalPlaylistScreen(
                     Text("Tải lại")
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun TikTokActionRow(
+    iconRes: Int,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = onClick)
+            .padding(start = 36.dp, end = 24.dp, top = 9.dp, bottom = 9.dp),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(39.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(BoneColor),
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White.copy(alpha = 0.9f),
+            modifier = Modifier.padding(horizontal = 11.dp),
         )
     }
 }

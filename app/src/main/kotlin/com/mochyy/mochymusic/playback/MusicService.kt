@@ -560,6 +560,9 @@ class MusicService :
 
     lateinit var sleepTimer: SleepTimer
 
+    /** the practice loop: jumps back to A every time playback reaches B */
+    lateinit var abRepeat: AbRepeat
+
     @Inject
     @PlayerCache
     lateinit var playerCache: SimpleCache
@@ -1123,6 +1126,8 @@ class MusicService :
         serviceSyncEngine.syncConnectedInBackground()
         sleepTimer = SleepTimer(scope, player)
         player.addListener(sleepTimer)
+        abRepeat = AbRepeat(scope, player)
+        player.addListener(abRepeat)
 
         scope.launch {
             dataStore.data
@@ -5256,6 +5261,7 @@ class MusicService :
         fadingPlayer = null
         player.removeListener(this)
         player.removeListener(sleepTimer)
+        player.removeListener(abRepeat)
         unregisterEqualizer(player)
         playerEqProcessors.values.toList().forEach { equalizerService.removeAudioProcessor(it) }
         playerSilenceProcessors.clear()
@@ -5792,8 +5798,10 @@ class MusicService :
         nextPlayer.removeListener(secondaryPlayerListener)
         nextPlayer.addListener(this)
         nextPlayer.addListener(sleepTimer)
+        nextPlayer.addListener(abRepeat)
 
         sleepTimer.player = player
+        abRepeat.player = player
         // nextPlayer seeked to the new song before this listener attached, so tell the service and scrobbler now
         currentMediaMetadata.value = player.currentMetadata
         onMediaItemTransition(player.currentMediaItem, Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)

@@ -134,6 +134,8 @@ fun PlayerActionMenu(
 
     var showChoosePlaylistDialog by remember { mutableStateOf(false) }
     var showSleepTimer by remember { mutableStateOf(false) }
+    var showAbRepeat by remember { mutableStateOf(false) }
+    var showBookmarks by remember { mutableStateOf(false) }
     var showAudioDevices by remember { mutableStateOf(false) }
     var showPlaybackSpeed by remember { mutableStateOf(false) }
     var showLyricsEditor by remember { mutableStateOf(false) }
@@ -297,6 +299,18 @@ fun PlayerActionMenu(
                             }
                         },
                     )
+                    val localFile = currentMetadata?.localUri?.takeIf { it.startsWith("file:") }
+                    if (localFile != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        MenuRow(
+                            icon = R.drawable.music_note,
+                            title = "Chia sẻ tệp nhạc",
+                            onClick = {
+                                onDismiss()
+                                com.mochyy.mochymusic.ui.player.share.LocalFileShare.share(context, localFile)
+                            },
+                        )
+                    }
                     val albumId = currentMetadata?.album?.id
                     if (!albumId.isNullOrBlank() && onOpenRoute != null) {
                         Spacer(modifier = Modifier.height(8.dp))
@@ -373,6 +387,8 @@ fun PlayerActionMenu(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     SleepTimerRow(onClick = { showSleepTimer = true })
+                    AbRepeatRow(onClick = { showAbRepeat = true })
+                    BookmarkRow(onClick = { showBookmarks = true })
                 } else {
                 // opened from the lyrics page the lyrics tools are what the menu is for, so they come first and take the two big cards
                 if (fromLyrics) {
@@ -547,6 +563,8 @@ fun PlayerActionMenu(
                 DeviceMenuRows(onDismiss = onDismiss)
                 Spacer(modifier = Modifier.height(8.dp))
                 SleepTimerRow(onClick = { showSleepTimer = true })
+                AbRepeatRow(onClick = { showAbRepeat = true })
+                BookmarkRow(onClick = { showBookmarks = true })
                 Spacer(modifier = Modifier.height(8.dp))
                 KeepScreenOnRow()
                 Spacer(modifier = Modifier.height(8.dp))
@@ -648,6 +666,12 @@ fun PlayerActionMenu(
     }
     if (showSleepTimer) {
         SleepTimerSheet(onDismiss = { showSleepTimer = false })
+    }
+    if (showAbRepeat) {
+        AbRepeatSheet(onDismiss = { showAbRepeat = false })
+    }
+    if (showBookmarks) {
+        BookmarkSheet(onDismiss = { showBookmarks = false })
     }
     if (showAudioDevices) {
         DeviceOutputSheet(onDismiss = { showAudioDevices = false })
@@ -797,6 +821,50 @@ private fun SleepTimerRow(onClick: () -> Unit) {
             if (label != null) {
                 Text(
                     text = label,
+                    color = Color(0xFF9A9A9A),
+                    fontSize = 12.sp,
+                )
+            }
+        },
+    )
+}
+
+@Composable
+private fun AbRepeatRow(onClick: () -> Unit) {
+    val playerConnection = LocalPlayerConnection.current ?: return
+    val abRepeat = playerConnection.service.abRepeat
+    MenuRow(
+        icon = if (abRepeat.isActive) R.drawable.repeat_on else R.drawable.repeat,
+        title = "Lặp đoạn A-B",
+        onClick = onClick,
+        trailing = {
+            if (abRepeat.isActive) {
+                Text(
+                    text = "${formatRemaining(abRepeat.startMs)} – ${formatRemaining(abRepeat.endMs)}",
+                    color = Color(0xFF9A9A9A),
+                    fontSize = 12.sp,
+                )
+            }
+        },
+    )
+}
+
+@Composable
+private fun BookmarkRow(onClick: () -> Unit) {
+    val playerConnection = LocalPlayerConnection.current ?: return
+    val metadata by playerConnection.mediaMetadata.collectAsState()
+    val context = LocalContext.current
+    val count = metadata?.id
+        ?.let { com.mochyy.mochymusic.bookmark.SongBookmarks.times(context, it).size }
+        ?: 0
+    MenuRow(
+        icon = R.drawable.timer,
+        title = "Mốc thời gian",
+        onClick = onClick,
+        trailing = {
+            if (count > 0) {
+                Text(
+                    text = "$count mốc",
                     color = Color(0xFF9A9A9A),
                     fontSize = 12.sp,
                 )

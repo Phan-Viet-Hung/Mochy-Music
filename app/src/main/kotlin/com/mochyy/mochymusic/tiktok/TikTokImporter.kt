@@ -80,6 +80,14 @@ object TikTokImporter {
             .apply()
     }
 
+    /** the source link is kept so the list can be exported and re-imported after a reinstall */
+    private fun rememberSourceUrl(context: Context, songId: String, url: String) {
+        context.getSharedPreferences(PrefsName, Context.MODE_PRIVATE)
+            .edit()
+            .putString("url_$songId", url)
+            .apply()
+    }
+
     /** what happened, said the way a person would */
     fun summary(result: BatchResult): String {
         val single = result.items.singleOrNull()
@@ -183,6 +191,7 @@ object TikTokImporter {
 
         // already here: tell the caller instead of downloading the same video again
         if (existing != null && !forceRedownload) {
+            rememberSourceUrl(context, songId, url)
             val destPlaylistId = ensureTikTokPlaylist(database, targetPlaylistId, null)
             val linked = linkIfMissing(database, songId, destPlaylistId)
             return ItemResult(
@@ -273,6 +282,7 @@ object TikTokImporter {
             linkIfMissing(database, songId, destPlaylistId)
         }
 
+        rememberSourceUrl(context, songId, url)
         return ItemResult(
             url = url,
             status = Status.ADDED,

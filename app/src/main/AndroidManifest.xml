@@ -1129,6 +1129,29 @@
             </intent-filter>
         </service>
 
+        <!-- quick settings: play/pause, and a shortcut to the TikTok import box -->
+        <service
+            android:name=".playback.PlaybackTileService"
+            android:exported="true"
+            android:icon="@drawable/play"
+            android:label="Mochy"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".tiktok.TikTokImportTileService"
+            android:exported="true"
+            android:icon="@drawable/link"
+            android:label="Nhập TikTok"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <!-- mochy's own android auto screens: tabs, lists, the player and lyrics, all from google's car templates -->
         <service
             android:name=".car.MochyCarAppService"

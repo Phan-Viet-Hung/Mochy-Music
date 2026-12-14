@@ -274,6 +274,9 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val ACTION_SEARCH = "com.mochyy.mochymusic.action.SEARCH"
         private const val ACTION_LIBRARY = "com.mochyy.mochymusic.action.LIBRARY"
+
+        /** set by the TikTok quick settings tile, which cannot read the clipboard itself */
+        const val EXTRA_OPEN_TIKTOK_IMPORT = "com.mochyy.mochymusic.extra.OPEN_TIKTOK_IMPORT"
     }
 
     @Inject
@@ -1676,6 +1679,12 @@ class MainActivity : ComponentActivity() {
         if (intent.action == com.mochyy.mochymusic.link.phone.PhoneLinkService.ActionOpenTvLink) {
             intent.action = null
             openDevicesRequests++
+            return
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_TIKTOK_IMPORT, false)) {
+            intent.removeExtra(EXTRA_OPEN_TIKTOK_IMPORT)
+            com.mochyy.mochymusic.tiktok.TikTokImportRequest.request()
+            navController.navigate("local_playlist/${com.mochyy.mochymusic.tiktok.TikTokImporter.TIKTOK_PLAYLIST_ID}")
             return
         }
         if (importSharedAudio(intent)) return
