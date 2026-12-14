@@ -293,6 +293,19 @@ object TikTokImporter {
         )
     }
 
+    /** opens the TikTok playlist for callers that need it to exist before the first import */
+    suspend fun ensurePlaylist(database: MusicDatabase): String = withContext(Dispatchers.IO) {
+        ensureTikTokPlaylist(database, null, null)
+    }
+
+    /** puts the empty TikTok playlist in the library once, so the import screen is reachable before any song exists */
+    suspend fun seedPlaylistOnce(context: Context, database: MusicDatabase) {
+        val prefs = context.getSharedPreferences(PrefsName, Context.MODE_PRIVATE)
+        if (prefs.getBoolean("playlist_seeded", false)) return
+        ensurePlaylist(database)
+        prefs.edit().putBoolean("playlist_seeded", true).apply()
+    }
+
     /** the TikTok playlist is made on the first import and its cover follows the newest song */
     private fun ensureTikTokPlaylist(
         database: MusicDatabase,

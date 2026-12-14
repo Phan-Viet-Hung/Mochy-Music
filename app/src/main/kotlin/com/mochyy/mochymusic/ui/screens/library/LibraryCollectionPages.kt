@@ -3,6 +3,7 @@
 package com.mochyy.mochymusic.ui.screens.library
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
@@ -131,6 +132,16 @@ internal fun LibraryPlaylistsPage(navController: NavController) {
     val playlists by viewModel.playlists.collectAsState()
     val resources = LocalContext.current.resources
     val database = LocalDatabase.current
+    // the TikTok import box lives in the TikTok playlist; put that playlist in the list once so it can be found before
+    // anything has been imported into it
+    val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                com.mochyy.mochymusic.tiktok.TikTokImporter.seedPlaylistOnce(context.applicationContext, database)
+            }
+        }
+    }
     val player = LocalPlayerConnection.current
     val menuState = LocalMenuState.current
     val scope = rememberCoroutineScope()

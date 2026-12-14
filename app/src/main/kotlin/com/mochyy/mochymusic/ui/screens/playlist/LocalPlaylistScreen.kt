@@ -203,16 +203,17 @@ fun LocalPlaylistScreen(
     val (manualCrossfadeDuration) = rememberPreference(CrossfadeDurationKey, defaultValue = 5f)
     var showSortDialog by remember { mutableStateOf(false) }
     var showTikTokDialog by remember { mutableStateOf(false) }
-    var tikTokUrlInput by remember { mutableStateOf("") }
-    var isImportingTikTok by remember { mutableStateOf(false) }
-    var tikTokProgress by remember { mutableStateOf("") }
-    var tikTokAudioOnly by remember { mutableStateOf(com.mochyy.mochymusic.tiktok.TikTokImporter.isAudioOnlyDefault(context)) }
-    var duplicateTikTokSongId by remember { mutableStateOf<String?>(null) }
-    var duplicateTikTokTitle by remember { mutableStateOf("") }
-    var duplicateTikTokUrl by remember { mutableStateOf("") }
-    val playerBottomSheet = com.mochyy.mochymusic.ui.component.LocalPlayerBottomSheetState.current
     val isTikTokPlaylist = remember(viewModel.playlistId, playlist?.playlist?.name) {
         com.mochyy.mochymusic.tiktok.TikTokImporter.isTikTokPlaylist(viewModel.playlistId, playlist?.playlist?.name)
+    }
+    // the playlist used to be made by the first import only, so a fresh library (or the quick settings tile) stopped at
+    // an endless loading skeleton with no way to reach the import box; make it as soon as its screen opens
+    LaunchedEffect(viewModel.playlistId) {
+        if (viewModel.playlistId == com.mochyy.mochymusic.tiktok.TikTokImporter.TIKTOK_PLAYLIST_ID) {
+            withContext(Dispatchers.IO) {
+                runCatching { com.mochyy.mochymusic.tiktok.TikTokImporter.ensurePlaylist(database) }
+            }
+        }
     }
     // downloaded files are left behind when a song leaves the library; sweep them here
     LaunchedEffect(isTikTokPlaylist) {
@@ -222,28 +223,12 @@ fun LocalPlaylistScreen(
             }
         }
     }
-    // the quick settings tile asks for the link box and pre-fills it from the clipboard
+    // the quick settings tile asks for the link box, which fills itself from the clipboard when it opens
     val tikTokImportRequests by com.mochyy.mochymusic.tiktok.TikTokImportRequest.requests.collectAsState()
     var handledTikTokRequest by remember { mutableStateOf(0L) }
     LaunchedEffect(tikTokImportRequests, isTikTokPlaylist) {
         if (isTikTokPlaylist && tikTokImportRequests > handledTikTokRequest) {
             handledTikTokRequest = tikTokImportRequests
-            val clip = runCatching {
-                (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
-                    as? android.content.ClipboardManager)
-                    ?.primaryClip
-                    ?.takeIf { it.itemCount > 0 }
-                    ?.getItemAt(0)
-                    ?.coerceToText(context)
-                    ?.toString()
-            }.getOrNull()
-            tikTokUrlInput = if (clip != null &&
-                com.mochyy.mochymusic.tiktok.TikTokImporter.extractTikTokUrl(clip) != null
-            ) {
-                clip
-            } else {
-                ""
-            }
             showTikTokDialog = true
         }
     }
@@ -292,17 +277,13 @@ fun LocalPlaylistScreen(
                 com.mochyy.mochymusic.ui.component.TopToaster.show("File này không có link TikTok nào")
                 return@launch
             }
-            isImportingTikTok = true
-            tikTokProgress = "Đang nhập ${links.size} link..."
             val result = com.mochyy.mochymusic.tiktok.TikTokImporter.importBatch(
                 context = context,
                 database = database,
                 rawInput = links.joinToString("\n"),
                 targetPlaylistId = viewModel.playlistId,
-                audioOnly = tikTokAudioOnly,
+                audioOnly = com.mochyy.mochymusic.tiktok.TikTokImporter.isAudioOnlyDefault(context),
             )
-            isImportingTikTok = false
-            tikTokProgress = ""
             com.mochyy.mochymusic.ui.component.TopToaster.show(
                 com.mochyy.mochymusic.tiktok.TikTokImporter.summary(result),
             )
@@ -787,6 +768,88 @@ fun LocalPlaylistScreen(
             }
         }
 
+        if (!isSearching && editable && isTikTokPlaylist) {
+                item(key = "add_tiktok_row") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .combinedClickable(onClick = {
+                                showTikTokDialog = true
+                            })
+                            .padding(start = 36.dp, end = 24.dp, top = 9.dp, bottom = 9.dp)
+                            .animateItem(),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(39.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(BoneColor),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.link),
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Text(
+                            text = "Thêm từ link TikTok",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.9f),
+                            modifier = Modifier.padding(horizontal = 11.dp),
+                        )
+                    }
+                }
+                item(key = "export_tiktok_row") {
+                    TikTokActionRow(
+                        iconRes = R.drawable.download,
+                        label = "Xuất nhạc ra thẻ nhớ",
+                        onClick = {
+                            coroutineScope.launch {
+                                val result = com.mochyy.mochymusic.tiktok.TikTokFiles.exportAll(context, database)
+                                val message = when {
+                                    result.exported == 0 && result.failed > 0 ->
+                                        "Không xuất được bài nào (${result.failed} lỗi)"
+                                    result.failed > 0 ->
+                                        "Đã xuất ${result.exported} bài, ${result.failed} lỗi → ${result.location}"
+                                    else -> "Đã xuất ${result.exported} bài vào ${result.location}"
+                                }
+                                com.mochyy.mochymusic.ui.component.TopToaster.show(message)
+                            }
+                        },
+                    )
+                }
+                item(key = "backup_tiktok_row") {
+                    TikTokActionRow(
+                        iconRes = R.drawable.ios_share,
+                        label = "Sao lưu danh sách link",
+                        onClick = {
+                            coroutineScope.launch {
+                                com.mochyy.mochymusic.tiktok.TikTokFiles.backupLinks(context, database)
+                                    .onSuccess {
+                                        com.mochyy.mochymusic.ui.component.TopToaster.show("Đã lưu danh sách link: $it")
+                                    }
+                                    .onFailure {
+                                        com.mochyy.mochymusic.ui.component.TopToaster.show(
+                                            "Không lưu được danh sách: ${it.message ?: "lỗi không xác định"}",
+                                        )
+                                    }
+                            }
+                        },
+                    )
+                }
+                item(key = "restore_tiktok_row") {
+                    TikTokActionRow(
+                        iconRes = R.drawable.history,
+                        label = "Nhập từ file sao lưu",
+                        onClick = { tikTokBackupPicker.launch(arrayOf("*/*")) },
+                    )
+                }
+        }
+
         val displayedSongs = if (isSearching) filteredSongs else mutableSongs
         itemsIndexed(
             items = displayedSongs,
@@ -1014,88 +1077,6 @@ fun LocalPlaylistScreen(
                     )
                 }
             }
-            if (isTikTokPlaylist) {
-                item(key = "add_tiktok_row") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .combinedClickable(onClick = {
-                                tikTokUrlInput = ""
-                                showTikTokDialog = true
-                            })
-                            .padding(start = 36.dp, end = 24.dp, top = 9.dp, bottom = 9.dp)
-                            .animateItem(),
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(39.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(BoneColor),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.link),
-                                contentDescription = null,
-                                tint = Color.White.copy(alpha = 0.85f),
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        Text(
-                            text = "Thêm từ link TikTok",
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White.copy(alpha = 0.9f),
-                            modifier = Modifier.padding(horizontal = 11.dp),
-                        )
-                    }
-                }
-                item(key = "export_tiktok_row") {
-                    TikTokActionRow(
-                        iconRes = R.drawable.download,
-                        label = "Xuất nhạc ra thẻ nhớ",
-                        onClick = {
-                            coroutineScope.launch {
-                                val result = com.mochyy.mochymusic.tiktok.TikTokFiles.exportAll(context, database)
-                                val message = when {
-                                    result.exported == 0 && result.failed > 0 ->
-                                        "Không xuất được bài nào (${result.failed} lỗi)"
-                                    result.failed > 0 ->
-                                        "Đã xuất ${result.exported} bài, ${result.failed} lỗi → ${result.location}"
-                                    else -> "Đã xuất ${result.exported} bài vào ${result.location}"
-                                }
-                                com.mochyy.mochymusic.ui.component.TopToaster.show(message)
-                            }
-                        },
-                    )
-                }
-                item(key = "backup_tiktok_row") {
-                    TikTokActionRow(
-                        iconRes = R.drawable.ios_share,
-                        label = "Sao lưu danh sách link",
-                        onClick = {
-                            coroutineScope.launch {
-                                com.mochyy.mochymusic.tiktok.TikTokFiles.backupLinks(context, database)
-                                    .onSuccess {
-                                        com.mochyy.mochymusic.ui.component.TopToaster.show("Đã lưu danh sách link: $it")
-                                    }
-                                    .onFailure {
-                                        com.mochyy.mochymusic.ui.component.TopToaster.show(
-                                            "Không lưu được danh sách: ${it.message ?: "lỗi không xác định"}",
-                                        )
-                                    }
-                            }
-                        },
-                    )
-                }
-                item(key = "restore_tiktok_row") {
-                    TikTokActionRow(
-                        iconRes = R.drawable.history,
-                        label = "Nhập từ file sao lưu",
-                        onClick = { tikTokBackupPicker.launch(arrayOf("*/*")) },
-                    )
-                }
-            }
         }
 
         if (!isSearching && songs.isNotEmpty()) {
@@ -1242,166 +1223,9 @@ fun LocalPlaylistScreen(
     }
 
     if (showTikTokDialog) {
-        val detectedLinks = com.mochyy.mochymusic.tiktok.TikTokImporter.extractTikTokUrls(tikTokUrlInput).size
-        AlertDialog(
-            onDismissRequest = { if (!isImportingTikTok) showTikTokDialog = false },
-            title = {
-                Text(if (detectedLinks > 1) "Thêm $detectedLinks video TikTok" else "Thêm từ link TikTok")
-            },
-            text = {
-                Column {
-                    androidx.compose.material3.OutlinedTextField(
-                        value = tikTokUrlInput,
-                        onValueChange = { tikTokUrlInput = it },
-                        label = { Text("Dán link TikTok, mỗi dòng một link") },
-                        maxLines = 5,
-                        enabled = !isImportingTikTok,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(top = 4.dp),
-                    ) {
-                        androidx.compose.material3.Checkbox(
-                            checked = tikTokAudioOnly,
-                            onCheckedChange = {
-                                tikTokAudioOnly = it
-                                com.mochyy.mochymusic.tiktok.TikTokImporter.setAudioOnlyDefault(context, it)
-                            },
-                            enabled = !isImportingTikTok,
-                        )
-                        Text(
-                            text = "Chỉ tải âm thanh (nhẹ hơn)",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                    if (isImportingTikTok) {
-                        Text(
-                            text = tikTokProgress.ifBlank { "Đang tải..." },
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !isImportingTikTok && tikTokUrlInput.isNotBlank(),
-                    onClick = {
-                        isImportingTikTok = true
-                        tikTokProgress = "Đang chuẩn bị..."
-                        coroutineScope.launch {
-                            val result = com.mochyy.mochymusic.tiktok.TikTokImporter.importBatch(
-                                context = context,
-                                database = database,
-                                rawInput = tikTokUrlInput,
-                                targetPlaylistId = viewModel.playlistId,
-                                audioOnly = tikTokAudioOnly,
-                                onProgress = { done, total, _ ->
-                                    tikTokProgress = if (total > 1) "Đang tải $done/$total..." else "Đang tải..."
-                                },
-                            )
-                            isImportingTikTok = false
-                            tikTokProgress = ""
-                            val single = result.items.singleOrNull()
-                            if (single != null &&
-                                single.status == com.mochyy.mochymusic.tiktok.TikTokImporter.Status.EXISTS
-                            ) {
-                                showTikTokDialog = false
-                                duplicateTikTokSongId = single.songId
-                                duplicateTikTokTitle = single.title.orEmpty()
-                                duplicateTikTokUrl = single.url
-                            } else {
-                                if (result.failed == 0) {
-                                    showTikTokDialog = false
-                                    tikTokUrlInput = ""
-                                }
-                                com.mochyy.mochymusic.ui.component.TopToaster.show(
-                                    com.mochyy.mochymusic.tiktok.TikTokImporter.summary(result),
-                                )
-                            }
-                        }
-                    },
-                ) {
-                    Text(
-                        when {
-                            isImportingTikTok -> "Đang tải..."
-                            detectedLinks > 1 -> "Tải $detectedLinks video"
-                            else -> "Tải về"
-                        },
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    enabled = !isImportingTikTok,
-                    onClick = { showTikTokDialog = false },
-                ) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
-        )
-    }
-
-    val openTikTokSongId = duplicateTikTokSongId
-    if (openTikTokSongId != null) {
-        AlertDialog(
-            onDismissRequest = { if (!isImportingTikTok) duplicateTikTokSongId = null },
-            title = { Text("Bài này đã có") },
-            text = {
-                Text("“${duplicateTikTokTitle}” đã nằm trong thư viện. Mở bài hay tải lại từ TikTok?")
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !isImportingTikTok,
-                    onClick = {
-                        duplicateTikTokSongId = null
-                        coroutineScope.launch {
-                            val song = database.song(openTikTokSongId).first()
-                            if (song != null) {
-                                playerConnection.playQueue(
-                                    ListQueue(
-                                        title = song.song.title,
-                                        items = listOf(song.toMediaItem()),
-                                    ),
-                                )
-                                playerBottomSheet?.expandSoft()
-                            }
-                        }
-                    },
-                ) {
-                    Text("Mở bài")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    enabled = !isImportingTikTok,
-                    onClick = {
-                        val url = duplicateTikTokUrl
-                        duplicateTikTokSongId = null
-                        if (url.isNotBlank()) {
-                            isImportingTikTok = true
-                            com.mochyy.mochymusic.ui.component.TopToaster.show("Đang tải lại từ TikTok...")
-                            coroutineScope.launch {
-                                val result = com.mochyy.mochymusic.tiktok.TikTokImporter.importBatch(
-                                    context = context,
-                                    database = database,
-                                    rawInput = url,
-                                    targetPlaylistId = viewModel.playlistId,
-                                    audioOnly = tikTokAudioOnly,
-                                    forceRedownload = true,
-                                )
-                                isImportingTikTok = false
-                                com.mochyy.mochymusic.ui.component.TopToaster.show(
-                                    com.mochyy.mochymusic.tiktok.TikTokImporter.summary(result),
-                                )
-                            }
-                        }
-                    },
-                ) {
-                    Text("Tải lại")
-                }
-            },
+        TikTokImportDialog(
+            playlistId = viewModel.playlistId,
+            onDismiss = { showTikTokDialog = false },
         )
     }
 }
