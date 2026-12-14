@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 import com.mochyy.mochymusic.R
 import com.mochyy.mochymusic.constants.IslandLyricsKey
+import com.mochyy.mochymusic.utils.canShowFocus
 import com.mochyy.mochymusic.utils.hasOriginIsland
 import com.mochyy.mochymusic.utils.hyperIslandProtocol
 import com.mochyy.mochymusic.utils.rememberAllowedSwitch
@@ -24,9 +25,10 @@ fun islandLyricsSupported(context: Context): Boolean = Build.VERSION.SDK_INT >= 
 @Composable
 fun rememberIslandLyricsSwitch(): Pair<Boolean, (Boolean) -> Unit> {
     // originos keeps live updates from other apps off its island, the line goes through the music card there and needs no permission
-    // hyperos's super island is a focus notification, not a live update, so there's nothing to ask for there either
+    // hyperos's own focus template needs xiaomi's per-app permission; a sideloaded build doesn't have it, and the line then goes up
+    // as android's promoted live update instead, so that case still asks for the live update switch like any other phone
     val context = LocalContext.current
-    if (hasOriginIsland(context) || hyperIslandProtocol(context) >= 3) {
+    if (hasOriginIsland(context) || (hyperIslandProtocol(context) >= 3 && canShowFocus(context))) {
         val (on, setOn) = rememberPreference(IslandLyricsKey, defaultValue = false)
         return on to setOn
     }

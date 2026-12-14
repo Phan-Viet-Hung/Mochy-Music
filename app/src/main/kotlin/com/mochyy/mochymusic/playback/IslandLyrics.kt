@@ -26,6 +26,7 @@ import com.mochyy.mochymusic.lyrics.LyricsEntry
 import com.mochyy.mochymusic.lyrics.LyricsUtils
 import com.mochyy.mochymusic.models.MediaMetadata
 import com.mochyy.mochymusic.ui.utils.resize
+import com.mochyy.mochymusic.utils.canShowFocus
 import com.mochyy.mochymusic.utils.dataStore
 import com.mochyy.mochymusic.utils.hyperIslandProtocol
 import com.mochyy.mochymusic.utils.requestPromotedOngoing
@@ -69,6 +70,10 @@ class IslandLyrics(
     private var lineIndex = -1
     private var postedLineIndex = -1
     private val hyperIsland by lazy { hyperIslandProtocol(context) >= 3 }
+    // xiaomi only draws the miui.focus.param template for apps it has allowed to post focus notifications; a sideloaded
+    // build is not one of them, and a payload without that permission is dropped rather than shown, so those phones take
+    // android's own promoted live update instead, which reaches the super island without asking xiaomi for anything
+    private val focusIsland by lazy { hyperIsland && canShowFocus(context) }
     // set when this phone's skin broke building the live update, so it stops trying instead of failing every line
     private var broken = false
 
@@ -117,15 +122,15 @@ class IslandLyrics(
         // the island swaps to the new song's title at once instead of leaving the old line up while these lyrics load
         art = null
         if (shown != null) post(song, null)
-        if (hyperIsland) {
+        if (focusIsland) {
             art = loadArt(song)
             // the cover lands after the title went up, so the island is redrawn with it now instead of at the next line
             shown?.takeIf { it.mediaId == song.id }?.let { post(song, it.line, force = true) }
         }
         val lyrics = source.load(song)?.takeIf { it.synced }
         // with live updates turned off for mochy the post would land as a plain notification in the shade, changing every line
-        // on hyperos the super island draws it from miui.focus.param, so android's live update switch doesn't gate it there
-        if (lyrics == null || broken || (!hyperIsland && !manager.canPostPromotedNotifications())) {
+        // the focus template needs its own xiaomi permission, so only phones that have it skip android's live update gate
+        if (lyrics == null || broken || (!focusIsland && !manager.canPostPromotedNotifications())) {
             hide()
             return
         }
@@ -142,10 +147,10 @@ class IslandLyrics(
                 }
                 else -> {
                     // hyperos takes a moment to redraw the island, so it's sent a little ahead to land on the word instead of after it
-                    val pos = current.currentPosition + if (hyperIsland) leadMs else 0L
+                    val pos = current.currentPosition + if (focusIsland) leadMs else 0L
                     post(song, sungLine(lyrics, pos))
                     // the wait only knows when the next line starts, so with pieces paging inside a line it wakes often enough to catch them
-                    lyrics.nextChangeInMs(pos, current.playbackParameters.speed, minMs = PlayingTickMs, maxMs = if (hyperIsland) HyperPieceTickMs else 1_500L)
+                    lyrics.nextChangeInMs(pos, current.playbackParameters.speed, minMs = PlayingTickMs, maxMs = if (focusIsland) HyperPieceTickMs else 1_500L)
                 }
             }
             delay(waitMs)
@@ -158,7 +163,7 @@ class IslandLyrics(
         lineIndex = index
         val line = lyrics.lines.getOrNull(index)?.text?.replace('\n', ' ')?.trim()
             ?.takeIf { it.isNotEmpty() && !lyrics.isBreak(index, positionMs) } ?: return null
-        if (!hyperIsland) return line
+        if (!focusIsland) return line
         // hyperos's island can't scroll text, so a long line is paged through in island-wide pieces spread over the time it's sung
         val entry = lyrics.lines[index]
         val lineEnd = LyricsUtils.lineEndMs(lyrics.lines, index)
@@ -230,12 +235,13 @@ class IslandLyrics(
 
     private fun build(title: String, text: String): Notification =
         Notification.Builder(context, if (hyperIsland) HyperChannelId else ChannelId)
-            .apply { if (hyperIsland) addExtras(focusExtras(title, text)) }
+            .apply { if (focusIsland) addExtras(focusExtras(title, text)) }
             .setSmallIcon(R.drawable.mochy_notification)
             .setContentTitle(title)
             .setContentText(text)
-            // on hyperos a promoted live update beats the focus template and draws the plain island, so only other phones promote
-            .apply { if (!hyperIsland) setShortCriticalText(title).requestPromotedOngoing(true) }
+            // with the focus permission the template draws the island, and a promoted live update would beat it with the plain
+            // one; without the permission that template is dropped, so the promoted live update is the only thing that reaches it
+            .apply { if (!focusIsland) setShortCriticalText(title).requestPromotedOngoing(true) }
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
