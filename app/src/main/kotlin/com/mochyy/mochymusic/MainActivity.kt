@@ -1651,21 +1651,22 @@ class MainActivity : ComponentActivity() {
     private fun importSharedTikTok(intent: Intent, navController: NavHostController): Boolean {
         if (intent.action != Intent.ACTION_SEND) return false
         val rawText = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return false
-        if (com.mochyy.mochymusic.tiktok.TikTokImporter.extractTikTokUrl(rawText) == null) return false
+        val links = com.mochyy.mochymusic.tiktok.TikTokImporter.extractTikTokUrls(rawText)
+        if (links.isEmpty()) return false
         intent.action = null
         intent.removeExtra(Intent.EXTRA_TEXT)
-        com.mochyy.mochymusic.ui.component.TopToaster.show("Đang tải video TikTok...")
+        com.mochyy.mochymusic.ui.component.TopToaster.show(
+            if (links.size > 1) "Đang tải ${links.size} video TikTok..." else "Đang tải video TikTok...",
+        )
         lifecycle.coroutineScope.launch {
-            com.mochyy.mochymusic.tiktok.TikTokImporter
-                .importFromTikTok(applicationContext, database, rawText)
-                .onSuccess { title ->
-                    com.mochyy.mochymusic.ui.component.TopToaster.show("Đã thêm vào TikTok: $title")
-                    navController.navigate("local_playlist/${com.mochyy.mochymusic.tiktok.TikTokImporter.TIKTOK_PLAYLIST_ID}")
-                }
-                .onFailure { err ->
-                    reportException(err)
-                    com.mochyy.mochymusic.ui.component.TopToaster.show("Lỗi tải TikTok: ${err.message ?: "Không xác định"}")
-                }
+            val result = com.mochyy.mochymusic.tiktok.TikTokImporter
+                .importBatch(applicationContext, database, rawText)
+            com.mochyy.mochymusic.ui.component.TopToaster.show(
+                com.mochyy.mochymusic.tiktok.TikTokImporter.summary(result),
+            )
+            if (result.added > 0 || result.existing > 0) {
+                navController.navigate("local_playlist/${com.mochyy.mochymusic.tiktok.TikTokImporter.TIKTOK_PLAYLIST_ID}")
+            }
         }
         return true
     }

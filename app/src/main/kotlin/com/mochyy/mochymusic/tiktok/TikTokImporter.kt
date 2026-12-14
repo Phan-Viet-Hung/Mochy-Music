@@ -8,15 +8,17 @@ import com.mochyy.mochymusic.db.entities.PlaylistEntity
 import com.mochyy.mochymusic.db.entities.PlaylistSongMap
 import com.mochyy.mochymusic.db.entities.SongArtistMap
 import com.mochyy.mochymusic.db.entities.SongEntity
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.time.LocalDateTime
 import java.util.UUID
 
@@ -26,130 +28,329 @@ object TikTokImporter {
 
     private val UrlRegex = Regex("""https?://[^\s<>"]+""", RegexOption.IGNORE_CASE)
     private const val TikWmBase = "https://www.tikwm.com"
+    private const val PrefsName = "tiktok_import"
+    private const val KeyAudioOnly = "audio_only"
+    private const val DirName = "tiktok"
 
-    fun extractTikTokUrl(rawText: String?): String? {
-        if (rawText.isNullOrBlank()) return null
+    /** files this young are left alone: a download may still be writing them */
+    private const val OrphanGraceMs = 10 * 60 * 1000L
+
+    enum class Status { ADDED, EXISTS, FAILED }
+
+    data class ItemResult(
+        val url: String,
+        val status: Status,
+        val songId: String? = null,
+        val title: String? = null,
+        val error: String? = null,
+    )
+
+    data class BatchResult(val items: List<ItemResult>) {
+        val added get() = items.count { it.status == Status.ADDED }
+        val existing get() = items.count { it.status == Status.EXISTS }
+        val failed get() = items.count { it.status == Status.FAILED }
+        val firstFailure get() = items.firstOrNull { it.status == Status.FAILED }
+    }
+
+    fun extractTikTokUrls(rawText: String?): List<String> {
+        if (rawText.isNullOrBlank()) return emptyList()
         return UrlRegex.findAll(rawText)
             .map { it.value.trimEnd('.', ',', ')', ']', '"', '\'') }
-            .firstOrNull { url ->
+            .filter { url ->
                 val host = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
                 host == "tiktok.com" || host.endsWith(".tiktok.com")
             }
+            .distinct()
+            .toList()
     }
+
+    fun extractTikTokUrl(rawText: String?): String? = extractTikTokUrls(rawText).firstOrNull()
 
     fun isTikTokPlaylist(playlistId: String?, playlistName: String?): Boolean =
         playlistId == TIKTOK_PLAYLIST_ID || playlistName.equals(TIKTOK_PLAYLIST_NAME, ignoreCase = true)
 
+    /** the import remembers whether the user last asked for audio only */
+    fun isAudioOnlyDefault(context: Context): Boolean =
+        context.getSharedPreferences(PrefsName, Context.MODE_PRIVATE).getBoolean(KeyAudioOnly, false)
+
+    fun setAudioOnlyDefault(context: Context, value: Boolean) {
+        context.getSharedPreferences(PrefsName, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KeyAudioOnly, value)
+            .apply()
+    }
+
+    /** what happened, said the way a person would */
+    fun summary(result: BatchResult): String {
+        val single = result.items.singleOrNull()
+        if (single != null) {
+            return when (single.status) {
+                Status.ADDED -> "Đã thêm vào TikTok: ${single.title.orEmpty()}"
+                Status.EXISTS -> "Bài này đã có trong TikTok: ${single.title.orEmpty()}"
+                Status.FAILED -> "Lỗi tải TikTok: ${single.error ?: "Không xác định"}"
+            }
+        }
+        val parts = mutableListOf<String>()
+        if (result.added > 0) parts += "Đã thêm ${result.added} bài"
+        if (result.existing > 0) parts += "${result.existing} bài đã có"
+        if (result.failed > 0) parts += "${result.failed} bài lỗi"
+        val head = parts.joinToString(", ").ifBlank { "Không có gì để nhập" }
+        val reason = result.firstFailure?.error
+        return if (reason != null && result.failed == 1) "$head: $reason" else head
+    }
+
+    fun errorText(error: Throwable): String = when (error) {
+        is UnknownHostException, is ConnectException, is SocketTimeoutException -> "Không có kết nối mạng"
+        is IllegalArgumentException, is IllegalStateException ->
+            error.message?.takeIf { it.isNotBlank() } ?: "Lỗi không xác định"
+        else -> error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+    }
+
+    /** single-link import kept for callers that only need one result */
     suspend fun importFromTikTok(
         context: Context,
         database: MusicDatabase,
         rawInput: String,
         targetPlaylistId: String? = null,
-    ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val tiktokUrl = extractTikTokUrl(rawInput)
-                ?: throw IllegalArgumentException("Không tìm thấy link TikTok hợp lệ")
+        audioOnly: Boolean = isAudioOnlyDefault(context),
+        forceRedownload: Boolean = false,
+    ): Result<String> {
+        val result = importBatch(context, database, rawInput, targetPlaylistId, audioOnly, forceRedownload)
+        val item = result.items.firstOrNull()
+            ?: return Result.failure(IllegalArgumentException("Không tìm thấy link TikTok hợp lệ"))
+        return if (item.status == Status.FAILED) {
+            Result.failure(IllegalStateException(item.error ?: "Tải video TikTok thất bại"))
+        } else {
+            Result.success(item.title.orEmpty())
+        }
+    }
 
-            val metadata = fetchTikTokMetadata(tiktokUrl)
+    /**
+     * Every TikTok link found in [rawInput] is imported in turn. Files, songs and the
+     * playlist row are written one link at a time so a bad link never sinks the batch.
+     */
+    suspend fun importBatch(
+        context: Context,
+        database: MusicDatabase,
+        rawInput: String,
+        targetPlaylistId: String? = null,
+        audioOnly: Boolean = isAudioOnlyDefault(context),
+        forceRedownload: Boolean = false,
+        onProgress: ((done: Int, total: Int, url: String) -> Unit)? = null,
+    ): BatchResult = withContext(Dispatchers.IO) {
+        val urls = extractTikTokUrls(rawInput)
+        if (urls.isEmpty()) {
+            return@withContext BatchResult(
+                listOf(
+                    ItemResult(
+                        url = rawInput.take(160),
+                        status = Status.FAILED,
+                        error = "Không tìm thấy link TikTok hợp lệ",
+                    ),
+                ),
+            )
+        }
 
-            val tikTokDir = File(context.filesDir, "tiktok").apply { mkdirs() }
-            val videoFile = File(tikTokDir, "${metadata.videoId}.mp4")
-            if (!videoFile.exists() || videoFile.length() == 0L) {
-                downloadToFile(metadata.playUrl, videoFile)
+        val results = ArrayList<ItemResult>(urls.size)
+        urls.forEachIndexed { index, url ->
+            onProgress?.invoke(index + 1, urls.size, url)
+            TikTokImportNotifier.progress(context, index, urls.size)
+            val item = try {
+                importSingle(context, database, url, targetPlaylistId, audioOnly, forceRedownload)
+            } catch (t: Throwable) {
+                ItemResult(url, Status.FAILED, error = errorText(t))
             }
-            if (!videoFile.exists() || videoFile.length() == 0L) {
-                throw IllegalStateException("Tải video TikTok thất bại")
+            results += item
+        }
+
+        val batch = BatchResult(results)
+        runCatching { cleanupOrphanFiles(context, database) }
+        TikTokImportNotifier.finished(context, batch)
+        batch
+    }
+
+    private suspend fun importSingle(
+        context: Context,
+        database: MusicDatabase,
+        url: String,
+        targetPlaylistId: String?,
+        audioOnly: Boolean,
+        forceRedownload: Boolean,
+    ): ItemResult {
+        val metadata = fetchTikTokMetadata(url)
+        val songId = "TIKTOK_${metadata.videoId}"
+        val existing = database.song(songId).first()
+
+        // already here: tell the caller instead of downloading the same video again
+        if (existing != null && !forceRedownload) {
+            val destPlaylistId = ensureTikTokPlaylist(database, targetPlaylistId, null)
+            val linked = linkIfMissing(database, songId, destPlaylistId)
+            return ItemResult(
+                url = url,
+                status = if (linked) Status.ADDED else Status.EXISTS,
+                songId = songId,
+                title = existing.title,
+            )
+        }
+
+        val dir = File(context.filesDir, DirName).apply { mkdirs() }
+        val audioFile = audioOnly && metadata.audioUrl != null
+        val extension = if (audioFile) "mp3" else "mp4"
+        val mediaFile = File(dir, "${metadata.videoId}.$extension")
+        if (!mediaFile.exists() || mediaFile.length() == 0L) {
+            downloadToFile(if (audioFile) metadata.audioUrl!! else metadata.playUrl, mediaFile)
+        }
+        if (!mediaFile.exists() || mediaFile.length() == 0L) {
+            throw IllegalStateException(
+                if (audioFile) "Tải âm thanh TikTok thất bại" else "Tải video TikTok thất bại",
+            )
+        }
+
+        val thumbnailUri = metadata.coverUrl?.let { cover ->
+            val coverFile = File(dir, "${metadata.videoId}.jpg")
+            if (!coverFile.exists() || coverFile.length() == 0L) {
+                runCatching { downloadToFile(cover, coverFile) }
             }
-
-            val thumbnailUri = metadata.coverUrl?.let { cover ->
-                val coverFile = File(tikTokDir, "${metadata.videoId}.jpg")
-                if (!coverFile.exists() || coverFile.length() == 0L) {
-                    runCatching { downloadToFile(cover, coverFile) }
-                }
-                if (coverFile.exists() && coverFile.length() > 0L) {
-                    Uri.fromFile(coverFile).toString()
-                } else {
-                    cover
-                }
+            if (coverFile.exists() && coverFile.length() > 0L) {
+                Uri.fromFile(coverFile).toString()
+            } else {
+                cover
             }
+        }
 
-            val songId = "TIKTOK_${metadata.videoId}"
-            val existingSong = database.song(songId).first()
-            val txDone = CompletableDeferred<Unit>()
+        val duration = when {
+            audioFile && metadata.audioDurationSeconds > 0 -> metadata.audioDurationSeconds
+            else -> metadata.durationSeconds
+        }
+        val localUri = Uri.fromFile(mediaFile).toString()
 
-            database.transaction {
-                try {
-                    if (existingSong == null) {
+        database.withTransaction {
+            val now = LocalDateTime.now()
+            if (existing == null) {
+                insert(
+                    SongEntity(
+                        id = songId,
+                        title = metadata.title,
+                        duration = duration,
+                        thumbnailUrl = thumbnailUri,
+                        isLocal = true,
+                        inLibrary = now,
+                        localUri = localUri,
+                    ),
+                )
+
+                val artistId = artistByName(metadata.authorName)?.id
+                    ?: ArtistEntity.generateArtistId().also { newArtistId ->
                         insert(
-                            SongEntity(
-                                id = songId,
-                                title = metadata.title,
-                                duration = metadata.durationSeconds,
-                                thumbnailUrl = thumbnailUri,
+                            ArtistEntity(
+                                id = newArtistId,
+                                name = metadata.authorName,
                                 isLocal = true,
-                                inLibrary = LocalDateTime.now(),
-                                localUri = Uri.fromFile(videoFile).toString(),
-                            ),
-                        )
-
-                        val artistId = artistByName(metadata.authorName)?.id
-                            ?: ArtistEntity.generateArtistId().also { newArtistId ->
-                                insert(
-                                    ArtistEntity(
-                                        id = newArtistId,
-                                        name = metadata.authorName,
-                                        isLocal = true,
-                                    ),
-                                )
-                            }
-                        insert(
-                            SongArtistMap(
-                                songId = songId,
-                                artistId = artistId,
-                                position = 0,
                             ),
                         )
                     }
-
-                    val destPlaylistId = if (targetPlaylistId != null && playlistEntity(targetPlaylistId) != null) {
-                        targetPlaylistId
-                    } else {
-                        if (playlistEntity(TIKTOK_PLAYLIST_ID) == null) {
-                            insert(
-                                PlaylistEntity(
-                                    id = TIKTOK_PLAYLIST_ID,
-                                    name = TIKTOK_PLAYLIST_NAME,
-                                    thumbnailUrl = thumbnailUri,
-                                    isLocal = true,
-                                    isEditable = true,
-                                    createdAt = LocalDateTime.now(),
-                                    lastUpdateTime = LocalDateTime.now(),
-                                ),
-                            )
-                        }
-                        TIKTOK_PLAYLIST_ID
-                    }
-
-                    val alreadyInPlaylist = playlistSongMaps(songId).any { it.playlistId == destPlaylistId }
-                    if (!alreadyInPlaylist) {
-                        shiftPlaylistPositions(destPlaylistId, 1)
-                        insert(
-                            PlaylistSongMap(
-                                songId = songId,
-                                playlistId = destPlaylistId,
-                                position = 0,
-                            ),
-                        )
-                    }
-
-                    txDone.complete(Unit)
-                } catch (t: Throwable) {
-                    txDone.completeExceptionally(t)
-                }
+                insert(
+                    SongArtistMap(
+                        songId = songId,
+                        artistId = artistId,
+                        position = 0,
+                    ),
+                )
+            } else {
+                // a re-download keeps the song's place and play counts, only the file moves
+                update(
+                    existing.copy(
+                        title = metadata.title,
+                        duration = duration,
+                        thumbnailUrl = thumbnailUri ?: existing.thumbnailUrl,
+                        localUri = localUri,
+                        dateModified = now,
+                    ),
+                )
             }
 
-            txDone.await()
-            metadata.title
+            val destPlaylistId = ensureTikTokPlaylist(database, targetPlaylistId, thumbnailUri)
+            linkIfMissing(database, songId, destPlaylistId)
+        }
+
+        return ItemResult(
+            url = url,
+            status = Status.ADDED,
+            songId = songId,
+            title = metadata.title,
+        )
+    }
+
+    /** the TikTok playlist is made on the first import and its cover follows the newest song */
+    private fun ensureTikTokPlaylist(
+        database: MusicDatabase,
+        targetPlaylistId: String?,
+        thumbnailUri: String?,
+    ): String {
+        if (targetPlaylistId != null && database.playlistEntity(targetPlaylistId) != null) {
+            return targetPlaylistId
+        }
+        val existing = database.playlistEntity(TIKTOK_PLAYLIST_ID)
+        if (existing == null) {
+            database.insert(
+                PlaylistEntity(
+                    id = TIKTOK_PLAYLIST_ID,
+                    name = TIKTOK_PLAYLIST_NAME,
+                    thumbnailUrl = thumbnailUri,
+                    isLocal = true,
+                    isEditable = true,
+                    createdAt = LocalDateTime.now(),
+                    lastUpdateTime = LocalDateTime.now(),
+                ),
+            )
+        } else if (thumbnailUri != null && existing.thumbnailUrl != thumbnailUri) {
+            database.update(
+                existing.copy(
+                    thumbnailUrl = thumbnailUri,
+                    lastUpdateTime = LocalDateTime.now(),
+                ),
+            )
+        }
+        return TIKTOK_PLAYLIST_ID
+    }
+
+    /** true when the song needed adding to the playlist */
+    private fun linkIfMissing(database: MusicDatabase, songId: String, playlistId: String): Boolean {
+        val alreadyInPlaylist = database.playlistSongMaps(songId).any { it.playlistId == playlistId }
+        if (alreadyInPlaylist) return false
+        database.shiftPlaylistPositions(playlistId, 1)
+        database.insert(
+            PlaylistSongMap(
+                songId = songId,
+                playlistId = playlistId,
+                position = 0,
+            ),
+        )
+        return true
+    }
+
+    /**
+     * Deletes downloaded files no song points at any more, which is what leaves
+     * `filesDir/tiktok` growing forever once songs are removed from the library.
+     */
+    suspend fun cleanupOrphanFiles(context: Context, database: MusicDatabase) = withContext(Dispatchers.IO) {
+        val dir = File(context.filesDir, DirName)
+        val files = dir.listFiles() ?: return@withContext
+        val cutoff = System.currentTimeMillis() - OrphanGraceMs
+        for (file in files) {
+            if (!file.isFile || file.lastModified() > cutoff) continue
+            if (file.name.endsWith(".part")) {
+                file.delete()
+                continue
+            }
+            val base = file.name.substringBeforeLast('.')
+            val song = database.song("TIKTOK_$base").first()
+            val referenced = song != null &&
+                (
+                    song.localUri?.endsWith("/${file.name}") == true ||
+                        song.thumbnailUrl?.endsWith("/${file.name}") == true
+                    )
+            if (!referenced) file.delete()
         }
     }
 
@@ -160,6 +361,8 @@ object TikTokImporter {
         val durationSeconds: Int,
         val playUrl: String,
         val coverUrl: String?,
+        val audioUrl: String? = null,
+        val audioDurationSeconds: Int = -1,
     )
 
     private fun fetchTikTokMetadata(tiktokUrl: String): TikTokVideoMetadata {
@@ -196,6 +399,9 @@ object TikTokImporter {
         val playUrl = absolutizeTikWmUrl(rawPlay)
         val rawCover = data.optString("cover").ifBlank { data.optString("origin_cover") }
         val coverUrl = rawCover.takeIf { it.isNotBlank() }?.let(::absolutizeTikWmUrl)
+        val musicInfo = data.optJSONObject("music_info")
+        val audioUrl = data.optString("music").takeIf { it.isNotBlank() }?.let(::absolutizeTikWmUrl)
+            ?: musicInfo?.optString("play")?.takeIf { it.isNotBlank() }?.let(::absolutizeTikWmUrl)
         val author = data.optJSONObject("author")
         val authorName = author?.optString("nickname")?.ifBlank { author.optString("unique_id") }
             ?.takeIf { it.isNotBlank() } ?: "TikTok"
@@ -204,6 +410,7 @@ object TikTokImporter {
             .take(120)
             .ifBlank { "TikTok Video $videoId" }
         val duration = data.optInt("duration", -1)
+        val audioDuration = musicInfo?.optInt("duration", -1) ?: -1
 
         return TikTokVideoMetadata(
             videoId = videoId,
@@ -212,6 +419,8 @@ object TikTokImporter {
             durationSeconds = duration,
             playUrl = playUrl,
             coverUrl = coverUrl,
+            audioUrl = audioUrl,
+            audioDurationSeconds = audioDuration,
         )
     }
 

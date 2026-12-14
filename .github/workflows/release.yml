@@ -1,8 +1,9 @@
 name: Release
 
-# a tag like mochy-10.0.0 builds the signed release and leaves it as a draft; started by hand without a tag it builds one apk to download, no release
+# a tag like mochy-10.0.0 publishes a signed release; a push to custom or a hand start only builds an apk to download
 on:
   push:
+    branches: [ 'custom' ]
     tags: [ 'mochy-*' ]
   workflow_dispatch:
     inputs:
@@ -15,6 +16,11 @@ on:
         type: choice
         options: [ release-arm64, debug-arm64, release-universal ]
         default: release-arm64
+
+# a push to custom only builds an apk to download; it never publishes a release
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
