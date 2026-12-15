@@ -33,6 +33,20 @@ fun VibeMood.accent(): Color = when (this) {
     VibeMood.BLAZE -> Color(0xFFFFC857)
 }
 
+// the city is terraced: each mood owns a floating district, and the brightest sits highest.
+// tilting the camera down uncovers the districts below it, one neon layer after another
+fun VibeMood.deckZ(): Float = when (this) {
+    VibeMood.DEEP -> -0.30f
+    VibeMood.UNDERGROUND -> -0.10f
+    VibeMood.DREAMY -> 0.10f
+    VibeMood.BLAZE -> 0.30f
+}
+
+fun VibeMood.districtX(): Float = center().x * 0.68f
+fun VibeMood.districtY(): Float = center().y * 0.68f
+
+const val VibeDistrictHalf = 0.34f
+
 class VibeStar(
     val song: Song,
     val point: VibePoint,
@@ -66,18 +80,25 @@ fun normalizeVibeStars(songs: List<Song>, vibes: Map<String, VibePoint>): List<V
         // a little deterministic scatter so songs with the same reading do not stack into one dot
         val jitterX = jitter(song.id, 1)
         val jitterY = jitter(song.id, 2)
-        val x = ((nx * 2f - 1f) * 0.92f + jitterX).coerceIn(-1f, 1f)
-        val y = ((ny * 2f - 1f) * 0.92f + jitterY).coerceIn(-1f, 1f)
+        val gx = ((nx * 2f - 1f) * 0.92f + jitterX).coerceIn(-1f, 1f)
+        val gy = ((ny * 2f - 1f) * 0.92f + jitterY).coerceIn(-1f, 1f)
+        val mood = moodOf(gx, gy)
+        val center = mood.center()
+        // each mood's songs gather on their own floating district, so the city reads as terraces instead of one flat scatter
+        val x = mood.districtX() + (gx - center.x).coerceIn(-0.30f, 0.30f) * 0.92f
+        val y = mood.districtY() + (gy - center.y).coerceIn(-0.30f, 0.30f) * 0.92f
         val familiarity = (ln(1.0 + song.song.totalPlayTime) / playScale).toFloat().coerceIn(0f, 1f)
         val radius = 2.1f + familiarity * 2.5f + if (song.song.liked) 0.7f else 0f
-        val z = ((point.danceability + point.bassWeight) * 0.5f - 0.5f) * 1.15f
+        // the song light sits on top of its tower; the tower rises from its district's deck
+        val height = 0.05f + (point.danceability * 0.6f + point.energy * 0.4f).coerceIn(0f, 1f) * 0.15f
+        val z = mood.deckZ() + height
         VibeStar(
             song = song,
             point = point,
             x = x,
             y = y,
             z = z,
-            mood = moodOf(x, y),
+            mood = mood,
             color = vibeColor(nx, ny, point.minor),
             radius = radius,
             liked = song.song.liked,
@@ -119,6 +140,83 @@ private fun jitter(id: String, seed: Int): Float {
     val hash = (id.hashCode() * 73856093) xor (seed * 19349663)
     val value = ((hash ushr 8) and 0xFF) / 255f
     return (value - 0.5f) * 0.05f
+}
+
+/** One song's tower: a neon body standing on its district deck, with the song's light on the roof. */
+class VibeBuilding(
+    val star: VibeStar,
+    val baseX: Float,
+    val baseY: Float,
+    val baseZ: Float,
+    val topZ: Float,
+    /** How wide the tower reads in world units. */
+    val width: Float,
+    val seed: Int,
+) {
+    val mood: VibeMood get() = star.mood
+}
+
+/** A little car running the ring road around one district. */
+class VibeCar(
+    val phase: Float,
+    val speed: Float,
+    val radius: Float,
+    val color: Color,
+    val size: Float,
+    val clockwise: Boolean,
+)
+
+class VibeDistrict(
+    val mood: VibeMood,
+    val centerX: Float,
+    val centerY: Float,
+    val z: Float,
+    val half: Float,
+    val cars: List<VibeCar>,
+)
+
+class VibeCity(
+    val buildings: List<VibeBuilding>,
+    val districts: List<VibeDistrict>,
+) {
+    val bySongId: Map<String, VibeBuilding> = buildings.associateBy { it.star.song.id }
+}
+
+fun buildVibeCity(stars: List<VibeStar>): VibeCity {
+    val buildings = ArrayList<VibeBuilding>(stars.size)
+    for (star in stars) {
+        val width = 0.0075f + ((star.radius - 2.1f) / 3.2f).coerceIn(0f, 1f) * 0.007f
+        buildings += VibeBuilding(
+            star = star,
+            baseX = star.x,
+            baseY = star.y,
+            baseZ = star.mood.deckZ(),
+            topZ = star.z,
+            width = width,
+            seed = star.song.id.hashCode(),
+        )
+    }
+    val districts = VibeMood.entries.map { mood ->
+        val random = kotlin.random.Random(mood.ordinal * 977 + 41)
+        VibeDistrict(
+            mood = mood,
+            centerX = mood.districtX(),
+            centerY = mood.districtY(),
+            z = mood.deckZ(),
+            half = VibeDistrictHalf,
+            cars = List(3) { index ->
+                VibeCar(
+                    phase = random.nextFloat(),
+                    speed = 0.020f + random.nextFloat() * 0.022f,
+                    radius = 0.285f + random.nextFloat() * 0.045f,
+                    color = if (index == 1) Color.White else mood.accent(),
+                    size = 0.006f + random.nextFloat() * 0.003f,
+                    clockwise = index % 2 == 0,
+                )
+            },
+        )
+    }
+    return VibeCity(buildings, districts)
 }
 
 /** Pairs of nearby stars that share a mood, drawn as faint constellation lines. */

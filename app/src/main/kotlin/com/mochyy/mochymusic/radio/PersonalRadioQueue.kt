@@ -83,7 +83,7 @@ class PersonalRadioQueue(
     fun lineFor(title: String, artist: String, bpm: Int?): String =
         config.persona.talkLine(title, artist, bpm)
 
-    private fun stationTitle(): String = "Đài của ${config.persona.displayName}"
+    fun stationTitle(): String = "Đài của ${config.persona.displayName}"
 
     /** Songs played very recently are skipped, and the newer a play is the less it wants to come back. */
     private suspend fun recentListening(): Pair<Set<String>, Map<String, Int>> {

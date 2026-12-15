@@ -45,6 +45,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import android.content.Intent
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -70,6 +72,7 @@ import com.mochyy.mochymusic.constants.DjChattinessKey
 import com.mochyy.mochymusic.constants.DjInterventionKey
 import com.mochyy.mochymusic.constants.DjPersonaKey
 import com.mochyy.mochymusic.db.entities.Song
+import com.mochyy.mochymusic.playback.radio.DjVoice
 import com.mochyy.mochymusic.radio.DjChattiness
 import com.mochyy.mochymusic.radio.DjIntervention
 import com.mochyy.mochymusic.radio.DjPersona
@@ -102,6 +105,15 @@ fun PersonalRadioScreen(navController: NavController) {
     }
     val djLine by produceState<String?>(initialValue = null, connection) {
         connection?.djLine?.collect { value = it }
+    }
+    val voiceStatus by produceState(initialValue = DjVoice.Status.IDLE, connection) {
+        connection?.djVoiceStatus?.collect { value = it }
+    }
+    val context = LocalContext.current
+    fun openVoiceSettings() {
+        val intent = Intent("com.android.settings.TTS_SETTINGS")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(intent) }
     }
 
     val personaState = rememberPreference(DjPersonaKey, defaultValue = DjPersona.MOC.name)
@@ -229,6 +241,10 @@ fun PersonalRadioScreen(navController: NavController) {
 
             if (onAir && djLine != null) {
                 DjBubble(line = djLine.orEmpty(), accent = persona.color)
+            }
+
+            if (onAir && chattiness.level > 0 && voiceStatus == DjVoice.Status.UNAVAILABLE) {
+                VoiceUnavailableNotice(accent = persona.color, onOpenSettings = ::openVoiceSettings)
             }
 
             SectionLabel(text = stringResource(R.string.myradio_dj))
@@ -449,6 +465,47 @@ private fun DjBubble(line: String, accent: Color) {
                 fontFamily = InterFontFamily,
                 fontSize = 12.5.sp,
                 lineHeight = 17.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun VoiceUnavailableNotice(accent: Color, onOpenSettings: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 10.dp)
+            .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+            .background(Color(0xFFFF6C92).copy(alpha = 0.07f))
+            .border(1.dp, Color(0xFFFF6C92).copy(alpha = 0.22f), androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+            .padding(horizontal = 13.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.myradio_no_voice),
+            color = StationInk.copy(alpha = 0.82f),
+            fontFamily = InterFontFamily,
+            fontSize = 11.5.sp,
+            lineHeight = 16.sp,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(10.dp))
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(accent.copy(alpha = 0.16f))
+                .border(1.dp, accent.copy(alpha = 0.38f), CircleShape)
+                .clickable(onClick = onOpenSettings)
+                .padding(horizontal = 11.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = stringResource(R.string.myradio_open_tts),
+                color = accent,
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
             )
         }
     }

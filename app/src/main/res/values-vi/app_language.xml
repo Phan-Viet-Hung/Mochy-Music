@@ -13,6 +13,11 @@
     <string name="settings_disable_video_autoplay">Tắt tự phát video YouTube</string>
     <string name="settings_youtube_translations">Bản dịch từ YouTube</string>
     <string name="settings_sync_lyrics_video">Đồng bộ lời bài hát với video nhạc</string>
+    <string name="settings_ai_lyrics">AI viết lời từ phụ đề</string>
+    <string name="settings_ai_lyrics_desc">Khi chưa nguồn nào có lời, hoặc lời đã lưu không khớp với bài, nghe phụ đề của video và viết lại thành từng dòng có mốc thời gian</string>
+    <string name="lyrics_ai_working">AI đang nghe và viết lời…</string>
+    <string name="lyrics_ai_try">Để AI nghe và viết lời</string>
+    <string name="lyrics_ai_none">Bài này không có phụ đề để AI nghe</string>
     <string name="settings_dont_skip_failure">Không bỏ qua khi lỗi</string>
     <string name="settings_skip_timeout">Thời gian chờ bỏ qua</string>
     <string name="settings_seconds_short">%1$d giây</string>

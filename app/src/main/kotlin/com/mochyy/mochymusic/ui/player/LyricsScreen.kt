@@ -235,6 +235,8 @@ fun LyricsScreen(
     }
     val playerConnection = LocalPlayerConnection.current ?: return
     val viewModel: LyricsScreenViewModel = hiltViewModel()
+    val aiWorking by viewModel.aiWorking.collectAsState()
+    val aiEmpty by viewModel.aiEmpty.collectAsState()
     val density = LocalDensity.current
 
     val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
@@ -629,15 +631,49 @@ fun LyricsScreen(
 
                     LyricsLoadingDots(modifier = Modifier.align(Alignment.Center))
                 } else {
-                    Text(
-                        text = stringResource(R.string.lyrics_not_found),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = Color.White.copy(alpha = 0.5f),
-                        textAlign = TextAlign.Center,
+                    Column(
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .padding(horizontal = LyricsHeaderArtX)
-                    )
+                            .padding(horizontal = LyricsHeaderArtX),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.lyrics_not_found),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = Color.White.copy(alpha = 0.5f),
+                            textAlign = TextAlign.Center,
+                        )
+                        if (aiWorking) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = stringResource(R.string.lyrics_ai_working),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.55f),
+                                textAlign = TextAlign.Center,
+                            )
+                        } else {
+                            if (aiEmpty) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = stringResource(R.string.lyrics_ai_none),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.42f),
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                text = stringResource(R.string.lyrics_ai_try),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+                                    .clickable { mediaMetadata?.let(viewModel::writeAiLyrics) }
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
                 }
             } else {
                 LazyColumn(

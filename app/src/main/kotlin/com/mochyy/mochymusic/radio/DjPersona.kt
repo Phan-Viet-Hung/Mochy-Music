@@ -127,6 +127,14 @@ fun DjPersona.talkLine(title: String, artist: String, bpm: Int?): String {
     }
 }
 
+/** What the dj says when the station goes on air, before the first song. */
+fun DjPersona.stationLine(): String = when (this) {
+    DjPersona.MOC -> "Đài của Mộc đã lên sóng. Mình sẽ giữ nhịp chậm và ấm cho bạn."
+    DjPersona.NEON -> "Đài của Neon đây! Đèn đã bật, loa đã sẵn sàng. Bùng lên nào!"
+    DjPersona.MAI -> "Đài của Mai, giờ khuya. Mình sẽ nói nhỏ và để nhạc làm phần còn lại."
+    DjPersona.BUI -> "Đài của Bụi. Mình mang theo mấy bài hiếm, nghe thử nhé."
+}
+
 /** One line about why the next pick is next, for the deeper intervention levels. */
 fun DjPersona.courseLine(nextTitle: String, nextArtist: String): String = when (this) {
     DjPersona.MOC -> "Mình nối sang “$nextTitle” của $nextArtist để giữ mạch êm."

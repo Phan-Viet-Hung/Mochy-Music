@@ -518,6 +518,9 @@ class PlayerConnection(
     /** The dj's last spoken line, for the station screen's bubble. */
     val djLine: StateFlow<String?> get() = service.djLine
 
+    /** Whether a voice is installed, so the station can say why the dj is only text. */
+    val djVoiceStatus: StateFlow<com.mochyy.mochymusic.playback.radio.DjVoice.Status> get() = service.djVoiceStatus
+
     val personalRadioActive: StateFlow<Boolean> get() = service.personalRadioActive
 
     suspend fun fetchLyricsForMixIt(item: MediaItem): String? = service.fetchLyricsForMixIt(item)

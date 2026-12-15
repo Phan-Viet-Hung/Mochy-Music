@@ -1,4 +1,4 @@
-// turns the flat energy x brightness map into a tilted 3D sky, with depth and perspective so it can be rotated
+// turns the flat energy x brightness map into a tilted neon city, with height and depth so it can be orbited
 
 package com.mochyy.mochymusic.ui.screens.vibe
 
@@ -13,8 +13,9 @@ data class VibeProjected(
 )
 
 /**
- * Projects map coordinates into the canvas. The map turns around Z (twist) first, then tilts around X (pitch)
- * and turns around Y (yaw), so a flat rotation actually moves stars through depth and changes perspective.
+ * Projects city coordinates into the canvas. [x] and [y] run across the ground, [z] is height above it.
+ * Roll turns the city on the spot, yaw looks around it, and pitch raises the camera: at a high pitch the
+ * ground opens up, at a low pitch the towers stand against the horizon and the lower decks come forward.
  */
 class VibeProjection(
     private val viewCenter: Offset,
@@ -33,23 +34,20 @@ class VibeProjection(
     private val baseScale = radius * zoom
 
     fun project(x: Float, y: Float, z: Float): VibeProjected {
-        // roll around Z on the map plane
+        // roll around the vertical axis, on the ground plane
         val x1 = x * cosRoll - y * sinRoll
         val y1 = x * sinRoll + y * cosRoll
-        val z1 = z
-        // tilt around X
-        val y2 = y1 * cosPitch - z1 * sinPitch
-        val z2 = y1 * sinPitch + z1 * cosPitch
-        val x2 = x1
-        // orbit around Y
-        val x3 = x2 * cosYaw + z2 * sinYaw
-        val y3 = y2
-        val z3 = -x2 * sinYaw + z2 * cosYaw
-        val perspective = (1f / (1f - z3 * 0.18f)).coerceIn(0.55f, 1.8f)
+        // pitch: the ground folds up, height stands up the screen
+        val up = y1 * sinPitch + z * cosPitch
+        val depthAxis = z * sinPitch - y1 * cosPitch
+        // yaw: turn the whole city, height staying vertical
+        val x2 = x1 * cosYaw + depthAxis * sinYaw
+        val depth = -x1 * sinYaw + depthAxis * cosYaw
+        val perspective = (1f / (1f - depth * 0.18f)).coerceIn(0.55f, 1.8f)
         val scale = baseScale * perspective
         return VibeProjected(
-            position = Offset(viewCenter.x + x3 * scale, viewCenter.y - y3 * scale),
-            depth = z3,
+            position = Offset(viewCenter.x + x2 * scale, viewCenter.y - up * scale),
+            depth = depth,
             scale = perspective,
         )
     }

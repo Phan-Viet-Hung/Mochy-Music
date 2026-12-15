@@ -2,14 +2,20 @@
 
 package com.mochyy.mochymusic.viewmodels
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mochyy.mochymusic.db.MusicDatabase
 import com.mochyy.mochymusic.db.entities.LyricsEntity
+import com.mochyy.mochymusic.lyrics.AiLyrics
 import com.mochyy.mochymusic.lyrics.LyricsHelper
 import com.mochyy.mochymusic.models.MediaMetadata
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -18,11 +24,40 @@ import javax.inject.Inject
 class LyricsScreenViewModel
 @Inject
 constructor(
+    @ApplicationContext private val context: Context,
     private val lyricsHelper: LyricsHelper,
     // exposed so the lyrics screen can hand it to the translation helper which saves a finished translation against the sogn row
     val database: MusicDatabase,
 ) : ViewModel() {
     private val requestedIds = mutableSetOf<String>()
+
+    private val _aiWorking = MutableStateFlow(false)
+    val aiWorking: StateFlow<Boolean> = _aiWorking.asStateFlow()
+
+    // true after a run that found nothing to listen to, so the page can say so instead of waiting forever
+    private val _aiEmpty = MutableStateFlow(false)
+    val aiEmpty: StateFlow<Boolean> = _aiEmpty.asStateFlow()
+
+    /** The listener asking by hand: ignore the source cache and try the captions again. */
+    fun writeAiLyrics(mediaMetadata: MediaMetadata) {
+        if (_aiWorking.value) return
+        _aiWorking.value = true
+        _aiEmpty.value = false
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val written = AiLyrics.generate(context, mediaMetadata, existingLyrics = null, force = true)
+                if (written != null && written.lyrics.isNotBlank() && written.lyrics != LyricsEntity.LYRICS_NOT_FOUND) {
+                    database.query {
+                        upsert(LyricsEntity.fromLookup(mediaMetadata.id, written.lyrics, written.provider))
+                    }
+                } else {
+                    _aiEmpty.value = true
+                }
+            } finally {
+                _aiWorking.value = false
+            }
+        }
+    }
 
     fun ensureLyricsLoaded(mediaMetadata: MediaMetadata) {
         val id = mediaMetadata.id

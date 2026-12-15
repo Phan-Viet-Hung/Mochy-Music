@@ -21,6 +21,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.mochyy.mochymusic.R
+import com.mochyy.mochymusic.constants.AiLyricsKey
 import com.mochyy.mochymusic.constants.CanvasBestQualityKey
 import com.mochyy.mochymusic.constants.CanvasThumbnailAnimationKey
 import com.mochyy.mochymusic.constants.CanvasWifiOnlyKey
@@ -114,6 +115,7 @@ private fun badgeItems(): List<SettingsItem> {
 private fun lyricsItems(): List<SettingsItem> {
     val (youtubeTranslations, onYoutubeTranslationsChange) = rememberPreference(YouTubeCaptionTranslationKey, defaultValue = true)
     val (syncLyricsToVideo, onSyncLyricsToVideoChange) = rememberPreference(SyncLyricsToVideoKey, defaultValue = true)
+    val (aiLyrics, onAiLyricsChange) = rememberPreference(AiLyricsKey, defaultValue = true)
     val (romanizeAsMain, onRomanizeAsMainChange) = rememberPreference(LyricsRomanizeAsMainKey, defaultValue = false)
     val (highBloom, onHighBloomChange) = rememberPreference(LyricsHighBloomKey, defaultValue = true)
     val (softLight, onSoftLightChange) = rememberPreference(LyricsSoftLightKey, defaultValue = true)
@@ -137,6 +139,14 @@ private fun lyricsItems(): List<SettingsItem> {
             icon = painterResource(R.drawable.lyrics),
             checked = syncLyricsToVideo,
             onCheckedChange = onSyncLyricsToVideoChange,
+        ),
+        switchItem(
+            key = "AI lyrics from captions",
+            title = stringResource(R.string.settings_ai_lyrics),
+            icon = painterResource(R.drawable.sparks),
+            checked = aiLyrics,
+            onCheckedChange = onAiLyricsChange,
+            description = stringResource(R.string.settings_ai_lyrics_desc),
         ),
         switchItem(
             key = "Romanisation as the main line",

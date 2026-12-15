@@ -146,7 +146,7 @@ fun VibeMapScreen(navController: NavController) {
 
     fun playRegion(mood: VibeMood, first: VibeStar? = null) {
         val player = connection ?: return
-        val center = mood.center()
+        val center = Offset(mood.districtX(), mood.districtY())
         val region = stars
             .filter { it.mood == mood && it.song.id != first?.song?.id }
             .sortedBy { star ->

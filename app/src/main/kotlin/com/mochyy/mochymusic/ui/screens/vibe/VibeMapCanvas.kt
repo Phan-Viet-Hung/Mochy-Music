@@ -1,4 +1,5 @@
-// the map itself: a 3D sky of neon stars, with pinch zoom, pan, twist/3D rotation, tap selection and a camera that glides between regions
+// the city itself: a floating neon metropolis where every song is a lit tower, every mood a district, and
+// little cars run the ring roads; pinch zooms, one finger moves, two fingers orbit and tilt between decks
 
 package com.mochyy.mochymusic.ui.screens.vibe
 
@@ -61,21 +62,22 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.random.Random
 
-internal const val VibeMapBaseRadius = 0.44f
+internal const val VibeMapBaseRadius = 0.50f
 internal const val VibeInfoZoom = 1.75f
 internal const val VibeLyricsZoom = 2.8f
-private const val VibeMoodZoom = 2.05f
+private const val VibeMoodZoom = 1.92f
 private const val MinZoom = 0.85f
 private const val MaxZoom = 4.5f
-private const val DefaultYaw = -0.22f
-private const val DefaultPitch = 0.40f
+private const val DefaultYaw = -0.30f
+private const val DefaultPitch = 0.54f
 private const val DefaultRoll = 0f
-private const val MinPitch = -0.18f
-private const val MaxPitch = 0.95f
+private const val MinPitch = 0.08f
+private const val MaxPitch = 1.05f
 
 @Stable
 class VibeCameraState {
@@ -105,7 +107,7 @@ class VibeCameraState {
         pan = clampPan(pan + delta, zoom)
     }
 
-    /** Two fingers: pinch zooms, drag orbits around Y and X, twist rotates around Z. */
+    /** Two fingers: pinch zooms, drag orbits around the city, twist spins it on the spot. */
     fun transformMulti(zoomChange: Float, panDelta: Offset, rotationDegrees: Float) {
         flyJob?.cancel()
         zoom = (zoom * zoomChange).coerceIn(MinZoom, MaxZoom)
@@ -150,25 +152,23 @@ class VibeCameraState {
     }
 
     fun flyToMood(scope: CoroutineScope, mood: VibeMood) {
-        // each region gets a slightly different 3D angle, so flying in turns the map like a little planet
+        // each district gets its own angle, so flying in swings around the city instead of sliding flat
         val targetYaw = when (mood) {
             VibeMood.DEEP -> -0.46f
             VibeMood.DREAMY -> -0.24f
             VibeMood.UNDERGROUND -> 0.24f
             VibeMood.BLAZE -> 0.46f
         }
-        val targetPitch = 0.54f
-        val targetRoll = 0f
-        val center = mood.center()
+        val targetPitch = 0.68f
         val offset = VibeProjection(
             viewCenter = Offset.Zero,
             radius = mapRadius(),
             zoom = VibeMoodZoom,
             yaw = targetYaw,
             pitch = targetPitch,
-            roll = targetRoll,
-        ).project(center.x, center.y, 0f).position
-        flyTo(scope, VibeMoodZoom, Offset(-offset.x, -offset.y), targetYaw, targetPitch, targetRoll)
+            roll = 0f,
+        ).project(mood.districtX(), mood.districtY(), mood.deckZ()).position
+        flyTo(scope, VibeMoodZoom, Offset(-offset.x, -offset.y), targetYaw, targetPitch, 0f)
     }
 
     fun reset(scope: CoroutineScope) = flyTo(
@@ -202,6 +202,15 @@ private fun shortestAngle(value: Float): Float {
 
 private fun wrapAngle(value: Float): Float = shortestAngle(value)
 
+/** Painter's order for a given camera angle: far districts first, and far towers first inside each district. */
+private class VibeCityOrder(city: VibeCity, yaw: Float, pitch: Float, roll: Float) {
+    private val probe = VibeProjection(Offset.Zero, 1f, 1f, yaw, pitch, roll)
+    val districts: List<VibeDistrict> = city.districts.sortedBy { probe.project(it.centerX, it.centerY, it.z).depth }
+    val buildings: Map<VibeMood, List<VibeBuilding>> = city.buildings
+        .groupBy { it.mood }
+        .mapValues { (_, list) -> list.sortedBy { probe.project(it.star.x, it.star.y, it.topZ).depth } }
+}
+
 @Composable
 fun VibeMapCanvas(
     stars: List<VibeStar>,
@@ -220,15 +229,10 @@ fun VibeMapCanvas(
     val currentStars by rememberUpdatedState(stars)
     val tapRadius = with(LocalDensity.current) { 26.dp.toPx() }
     val labelSize = with(LocalDensity.current) { 9.sp.toPx() }
-    val edges = remember(stars) { buildVibeEdges(stars) }
-    val ordered = remember(stars, selectedSongId, camera.yaw, camera.pitch, camera.roll) {
-        val depthProjection = VibeProjection(Offset.Zero, 1f, 1f, camera.yaw, camera.pitch, camera.roll)
-        val byDepth = stars.sortedBy { depthProjection.project(it.x, it.y, it.z).depth }
-        if (selectedSongId == null) {
-            byDepth
-        } else {
-            byDepth.sortedBy { if (it.song.id == selectedSongId) 1 else 0 }
-        }
+    val city = remember(stars) { buildVibeCity(stars) }
+    val bridges = remember(stars) { buildVibeEdges(stars) }
+    val order = remember(city, camera.yaw, camera.pitch, camera.roll) {
+        VibeCityOrder(city, camera.yaw, camera.pitch, camera.roll)
     }
     val dust = remember {
         val random = Random(96)
@@ -259,11 +263,8 @@ fun VibeMapCanvas(
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
     }
-    val dreamyLabel = stringResource(R.string.vibemap_dreamy).uppercase()
-    val blazeLabel = stringResource(R.string.vibemap_blaze).uppercase()
-    val deepLabel = stringResource(R.string.vibemap_deep).uppercase()
-    val undergroundLabel = stringResource(R.string.vibemap_underground).uppercase()
-    val axisLegend = stringResource(R.string.vibemap_axes_legend)
+    val labels = VibeMood.entries.associateWith { stringResource(it.labelRes).uppercase() }
+    val cityLegend = stringResource(R.string.vibemap_city_legend)
     val rotateHint = stringResource(R.string.vibemap_rotate_hint)
 
     Box(
@@ -311,9 +312,14 @@ fun VibeMapCanvas(
                             var best: VibeStar? = null
                             var bestDistance = Float.MAX_VALUE
                             for (star in currentStars) {
-                                val projected = projection.project(star.x, star.y, star.z)
-                                val distance = (projected.position - tap).getDistance()
-                                val hit = tapRadius * projected.scale.coerceIn(0.85f, 1.3f)
+                                // tap either the light on the roof or the tower under it
+                                val roof = projection.project(star.x, star.y, star.z)
+                                val base = projection.project(star.x, star.y, star.mood.deckZ())
+                                val hit = tapRadius * roof.scale.coerceIn(0.85f, 1.3f)
+                                val distance = min(
+                                    (roof.position - tap).getDistance(),
+                                    distanceToSegment(tap, base.position, roof.position),
+                                )
                                 if (distance < hit && distance < bestDistance) {
                                     bestDistance = distance
                                     best = star
@@ -326,8 +332,7 @@ fun VibeMapCanvas(
                                 var moodDistance = Float.MAX_VALUE
                                 val moodThreshold = camera.mapRadius() * camera.zoom * 0.62f
                                 for (mood in VibeMood.entries) {
-                                    val center = mood.center()
-                                    val projected = projection.project(center.x, center.y, 0f)
+                                    val projected = projection.project(mood.districtX(), mood.districtY(), mood.deckZ())
                                     val distance = (projected.position - tap).getDistance()
                                     if (distance < moodThreshold && distance < moodDistance) {
                                         moodDistance = distance
@@ -356,20 +361,33 @@ fun VibeMapCanvas(
                 roll = camera.roll,
             )
 
-            drawRect(Color(0xFF05030E))
+            // which way the camera looks across the ground: a wall is drawn only when it faces the viewer
+            val rollCos = cos(camera.roll)
+            val rollSin = sin(camera.roll)
+            val camX = -sin(camera.yaw) * rollCos - cos(camera.pitch) * cos(camera.yaw) * rollSin
+            val camY = sin(camera.yaw) * rollSin - cos(camera.pitch) * cos(camera.yaw) * rollCos
+            val camZ = sin(camera.pitch) * cos(camera.yaw)
 
-            // slow aurora blobs behind the constellation
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFF04030C), Color(0xFF090720), Color(0xFF050312)),
+                    startY = 0f,
+                    endY = height,
+                ),
+            )
+
+            // slow aurora blobs behind the skyline
             val blobOne = Offset(
                 width * (0.24f + 0.05f * sin(now * 0.17f)),
-                height * (0.24f + 0.04f * cos(now * 0.21f)),
+                height * (0.22f + 0.04f * cos(now * 0.21f)),
             )
             val blobTwo = Offset(
                 width * (0.78f + 0.04f * cos(now * 0.14f)),
-                height * (0.72f + 0.05f * sin(now * 0.19f)),
+                height * (0.62f + 0.05f * sin(now * 0.19f)),
             )
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(Color(0xFF4423A8).copy(alpha = 0.34f), Color.Transparent),
+                    colors = listOf(Color(0xFF4423A8).copy(alpha = 0.30f), Color.Transparent),
                     center = blobOne,
                     radius = width * 0.62f,
                 ),
@@ -378,225 +396,75 @@ fun VibeMapCanvas(
             )
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(Color(0xFF8F1F63).copy(alpha = 0.24f), Color.Transparent),
+                    colors = listOf(Color(0xFF8F1F63).copy(alpha = 0.20f), Color.Transparent),
                     center = blobTwo,
                     radius = width * 0.55f,
                 ),
                 radius = width * 0.55f,
                 center = blobTwo,
             )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(Color(0xFF103A6B).copy(alpha = 0.34f), Color.Transparent),
-                    center = viewCenter,
-                    radius = radius * zoom * 1.35f,
-                ),
-                radius = radius * zoom * 1.35f,
-                center = viewCenter,
-            )
 
             for (star in dust) {
                 val twinkle = 0.5f + 0.5f * sin(now * star.speed + star.phase)
                 drawCircle(
-                    color = Color.White.copy(alpha = 0.06f + 0.16f * twinkle),
+                    color = Color.White.copy(alpha = 0.05f + 0.14f * twinkle),
                     radius = star.radius,
                     center = Offset(star.x * width, star.y * height),
                 )
             }
 
-            // soft region washes, brightening the selected energy corner
-            for (mood in VibeMood.entries) {
-                val center = mood.center()
-                val projected = projection.project(center.x, center.y, 0f)
-                val selected = mood == selectedMood
-                val wash = when {
-                    selectedMood == null -> 0.10f + 0.02f * sin(now * 0.6f + mood.ordinal)
-                    selected -> 0.30f + 0.05f * sin(now * 1.25f)
-                    else -> 0.025f
-                }
-                val glowRadius = radius * zoom * 0.62f * projected.scale
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            mood.accent().copy(alpha = wash),
-                            mood.accent().copy(alpha = wash * 0.28f),
-                            Color.Transparent,
-                        ),
-                        center = projected.position,
-                        radius = glowRadius,
-                    ),
-                    radius = glowRadius,
-                    center = projected.position,
-                )
-            }
+            // the city's own light spilling onto the clouds underneath it
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0xFF2750FF).copy(alpha = 0.18f), Color.Transparent),
+                    center = viewCenter + Offset(0f, radius * zoom * 0.42f),
+                    radius = radius * zoom * 1.15f,
+                ),
+                radius = radius * zoom * 1.15f,
+                center = viewCenter + Offset(0f, radius * zoom * 0.42f),
+            )
 
-            // 3D plane rings, projected so they turn into ellipses as the map tilts
-            for (ring in 1..3) {
-                drawVibeRing(
-                    projection = projection,
-                    centerX = 0f,
-                    centerY = 0f,
-                    worldRadius = ring / 3f,
-                    color = Color.White.copy(alpha = 0.05f),
-                    strokeWidth = 1.dp.toPx(),
-                )
-            }
-            selectedMood?.let { mood ->
-                val center = mood.center()
-                val pulse = 0.5f + 0.5f * sin(now * 1.4f)
-                drawVibeRing(
-                    projection = projection,
-                    centerX = center.x,
-                    centerY = center.y,
-                    worldRadius = 0.38f + 0.03f * pulse,
-                    color = mood.accent().copy(alpha = 0.26f + 0.14f * pulse),
-                    strokeWidth = 1.2.dp.toPx(),
-                )
-                drawVibeRing(
-                    projection = projection,
-                    centerX = center.x,
-                    centerY = center.y,
-                    worldRadius = 0.22f,
-                    color = mood.accent().copy(alpha = 0.16f),
-                    strokeWidth = 0.8.dp.toPx(),
-                )
-            }
+            val artist = CityArtist(
+                scope = this,
+                projection = projection,
+                camX = camX,
+                camY = camY,
+                camZ = camZ,
+                dp = 1.dp.toPx(),
+                scale = radius * zoom,
+                zoom = zoom,
+                now = now,
+            )
 
-            // X, Y and Z axes in the same 3D space as the stars
-            val axisStroke = 1.1.dp.toPx()
-            drawVibeAxis(projection, -1.04f, 0f, 0f, 1.04f, 0f, 0f, Color(0xFF6FE7FF), axisStroke)
-            drawVibeAxis(projection, 0f, -1.04f, 0f, 0f, 1.04f, 0f, Color(0xFFB46CFF), axisStroke)
-            drawVibeAxis(projection, 0f, 0f, -1.04f, 0f, 0f, 1.04f, Color(0xFFFF6AD5), axisStroke)
-
-            labelPaint.textSize = labelSize
-            val axisLabelAlpha = 0.62f
-            labelPaint.color = Color(0xFF6FE7FF).copy(alpha = axisLabelAlpha).toArgb()
-            val xEnd = projection.project(1.14f, 0f, 0f).position
-            drawContext.canvas.nativeCanvas.drawText("X", xEnd.x, xEnd.y + labelSize * 0.35f, labelPaint)
-            labelPaint.color = Color(0xFFB46CFF).copy(alpha = axisLabelAlpha).toArgb()
-            val yEnd = projection.project(0f, 1.14f, 0f).position
-            drawContext.canvas.nativeCanvas.drawText("Y", yEnd.x, yEnd.y + labelSize * 0.35f, labelPaint)
-            labelPaint.color = Color(0xFFFF6AD5).copy(alpha = axisLabelAlpha).toArgb()
-            val zEnd = projection.project(0f, 0f, 1.14f).position
-            drawContext.canvas.nativeCanvas.drawText("Z", zEnd.x, zEnd.y + labelSize * 0.35f, labelPaint)
-
-            // corner names fade out as the map zooms in
-            val cornerAlpha = ((1.5f - zoom) / 0.45f).coerceIn(0f, 1f) * 0.55f
-            if (cornerAlpha > 0.02f) {
-                val margin = 16.dp.toPx()
-                val corners = listOf(
-                    Triple(-0.80f, 0.80f, VibeMood.DREAMY),
-                    Triple(0.80f, 0.80f, VibeMood.BLAZE),
-                    Triple(-0.80f, -0.80f, VibeMood.DEEP),
-                    Triple(0.80f, -0.80f, VibeMood.UNDERGROUND),
-                )
-                for ((cx, cy, mood) in corners) {
-                    val p = projection.project(cx, cy, 0f).position
-                    if (p.x < -margin || p.x > width + margin || p.y < -margin || p.y > height + margin) continue
-                    val text = when (mood) {
-                        VibeMood.DREAMY -> dreamyLabel
-                        VibeMood.BLAZE -> blazeLabel
-                        VibeMood.DEEP -> deepLabel
-                        VibeMood.UNDERGROUND -> undergroundLabel
-                    }
-                    labelPaint.color = mood.accent().copy(alpha = cornerAlpha).toArgb()
-                    drawContext.canvas.nativeCanvas.drawText(text, p.x, p.y + labelSize * 0.35f, labelPaint)
+            // swap the painter's order so towers in front always cover the ones behind them
+            for (district in order.districts) {
+                val focus = selectedMood == null || selectedMood == district.mood
+                artist.district(district, selectedMood == district.mood, focus)
+                artist.cars(district, if (focus) 1f else 0.12f)
+                artist.bridges(bridges, district.mood, if (focus) 1f else 0.15f, selectedSongId, playingSongId)
+                for (building in order.buildings[district.mood].orEmpty()) {
+                    artist.building(
+                        building = building,
+                        selected = building.star.song.id == selectedSongId,
+                        playing = building.star.song.id == playingSongId,
+                        focus = focus,
+                    )
                 }
             }
 
-            // constellation lines, and the selected star's own web lit brighter
-            for ((a, b) in edges) {
-                val pa = projection.project(a.x, a.y, a.z)
-                val pb = projection.project(b.x, b.y, b.z)
-                val ax = pa.position.x
-                val ay = pa.position.y
-                val bx = pb.position.x
-                val by = pb.position.y
-                if (ax < -60f || ax > width + 60f || ay < -60f || ay > height + 60f) continue
-                if (bx < -60f || bx > width + 60f || by < -60f || by > height + 60f) continue
-                val lit = selectedSongId != null && (a.song.id == selectedSongId || b.song.id == selectedSongId)
-                val focus = selectedMood == null || (a.mood == selectedMood && b.mood == selectedMood)
-                drawLine(
-                    color = lerp(a.color, b.color, 0.5f).copy(alpha = if (lit) 0.42f else if (focus) 0.11f else 0.03f),
-                    start = Offset(ax, ay),
-                    end = Offset(bx, by),
-                    strokeWidth = if (lit) 1.2.dp.toPx() else 0.7.dp.toPx(),
-                    cap = StrokeCap.Round,
-                )
-            }
-
-            for (star in ordered) {
-                val projected = projection.project(star.x, star.y, star.z)
-                val x = projected.position.x
-                val y = projected.position.y
-                if (x < -50f || x > width + 50f || y < -50f || y > height + 50f) continue
-                val focus = selectedMood == null || star.mood == selectedMood
-                val alpha = if (focus) 1f else 0.10f
-                val phase = (star.song.id.hashCode() and 0xFF) / 255f * (2f * PI.toFloat())
-                val pulse = 0.86f + 0.14f * sin(now * 1.15f + phase)
-                val depthScale = projected.scale.coerceIn(0.82f, 1.32f)
-                val baseRadius = star.radius.dp.toPx() * (0.9f + 0.16f * (zoom - 1f).coerceIn(0f, 1.4f)) * depthScale
-                val selected = star.song.id == selectedSongId
-                val playing = star.song.id == playingSongId
-                val center = Offset(x, y)
-
-                if (playing) {
-                    val live = 0.5f + 0.5f * sin(now * 2.6f + phase)
-                    drawCircle(
-                        color = Color(0xFF8FE9FF).copy(alpha = 0.18f * alpha * (0.55f + 0.45f * live)),
-                        radius = baseRadius * (5.2f + live * 1.6f),
-                        center = center,
-                    )
-                    drawCircle(
-                        color = Color.White.copy(alpha = 0.82f * alpha),
-                        radius = baseRadius * (2.8f + live * 0.8f),
-                        center = center,
-                        style = Stroke(1.3.dp.toPx()),
-                    )
-                }
-                if (selected) {
-                    drawCircle(
-                        color = star.color.copy(alpha = 0.16f * pulse),
-                        radius = baseRadius * 5.2f,
-                        center = center,
-                    )
-                }
-                drawCircle(
-                    color = star.color.copy(alpha = 0.10f * alpha * pulse),
-                    radius = baseRadius * 3.4f,
-                    center = center,
-                )
-                drawCircle(
-                    color = star.color.copy(alpha = 0.24f * alpha * pulse),
-                    radius = baseRadius * 1.9f,
-                    center = center,
-                )
-                drawCircle(
-                    color = star.color.copy(alpha = 0.94f * alpha),
-                    radius = baseRadius,
-                    center = center,
-                )
-                drawCircle(
-                    color = Color.White.copy(alpha = 0.62f * alpha),
-                    radius = baseRadius * 0.34f,
-                    center = center,
-                )
-                if (star.liked) {
-                    drawCircle(
-                        color = Color.White.copy(alpha = 0.52f * alpha),
-                        radius = baseRadius * 0.52f,
-                        center = center,
-                        style = Stroke(0.8.dp.toPx()),
-                    )
-                }
-                if (selected) {
-                    val ring = baseRadius * 2.7f + (1.2f + 1.6f * pulse)
-                    drawCircle(
-                        color = Color.White.copy(alpha = 0.82f),
-                        radius = ring,
-                        center = center,
-                        style = Stroke(1.3.dp.toPx()),
-                    )
+            // district street signs, fading out once the listener is close enough to read the towers themselves
+            val signAlpha = ((2.35f - zoom) / 0.6f).coerceIn(0f, 1f)
+            if (signAlpha > 0.02f) {
+                labelPaint.textSize = labelSize
+                for (mood in VibeMood.entries) {
+                    val point = projection.project(
+                        mood.districtX(),
+                        mood.districtY() - VibeDistrictHalf + 0.045f,
+                        mood.deckZ() + 0.012f,
+                    ).position
+                    if (point.x < -40f || point.x > width + 40f || point.y < -40f || point.y > height + 40f) continue
+                    labelPaint.color = mood.accent().copy(alpha = signAlpha * 0.62f).toArgb()
+                    drawContext.canvas.nativeCanvas.drawText(labels[mood] ?: "", point.x, point.y, labelPaint)
                 }
             }
         }
@@ -608,7 +476,7 @@ fun VibeMapCanvas(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
-                text = axisLegend.uppercase(),
+                text = cityLegend.uppercase(),
                 color = Color.White.copy(alpha = 0.26f),
                 fontSize = 8.5.sp,
                 fontWeight = FontWeight.Bold,
@@ -634,46 +502,291 @@ fun VibeMapCanvas(
     }
 }
 
-private fun DrawScope.drawVibeRing(
-    projection: VibeProjection,
-    centerX: Float,
-    centerY: Float,
-    worldRadius: Float,
-    color: Color,
-    strokeWidth: Float,
+/** Draws the floating districts, their towers and their traffic, one projection at a time. */
+private class CityArtist(
+    private val scope: DrawScope,
+    private val projection: VibeProjection,
+    private val camX: Float,
+    private val camY: Float,
+    private val camZ: Float,
+    /** one dp in pixels */
+    private val dp: Float,
+    /** pixels per world unit at the centre of the view */
+    private val scale: Float,
+    private val zoom: Float,
+    private val now: Float,
 ) {
-    val segments = 72
-    val path = Path()
-    val full = (2f * PI.toFloat())
-    for (i in 0..segments) {
-        val angle = i.toFloat() / segments * full
-        val projected = projection.project(
-            centerX + cos(angle) * worldRadius,
-            centerY + sin(angle) * worldRadius,
-            0f,
+    private fun at(x: Float, y: Float, z: Float): VibeProjected = projection.project(x, y, z)
+
+    private fun facing(nx: Float, ny: Float): Boolean = nx * camX + ny * camY > 0.0001f
+
+    private fun towerPath(a: VibeProjected, b: VibeProjected, c: VibeProjected, d: VibeProjected): Path =
+        Path().apply {
+            moveTo(a.position.x, a.position.y)
+            lineTo(b.position.x, b.position.y)
+            lineTo(c.position.x, c.position.y)
+            lineTo(d.position.x, d.position.y)
+            close()
+        }
+
+    fun district(district: VibeDistrict, selected: Boolean, focus: Boolean) {
+        val h = district.half
+        val z = district.z
+        val accent = district.mood.accent()
+        val x0 = district.centerX - h
+        val x1 = district.centerX + h
+        val y0 = district.centerY - h
+        val y1 = district.centerY + h
+        val slab = 0.035f
+        val tie = if (focus) 1f else 0.22f
+        val glow = if (selected) 1f else 0.55f
+
+        // the platform's dark underside, so a tilted view shows a floating slab instead of a flat sheet
+        if (camZ > 0f) {
+            val bottom = towerPath(at(x0, y0, z - slab), at(x1, y0, z - slab), at(x1, y1, z - slab), at(x0, y1, z - slab))
+            scope.drawPath(bottom, Color(0xFF06050F).copy(alpha = 0.9f * tie))
+        }
+        val east = listOf(at(x1, y0, z), at(x1, y1, z), at(x1, y1, z - slab), at(x1, y0, z - slab))
+        val west = listOf(at(x0, y0, z), at(x0, y1, z), at(x0, y1, z - slab), at(x0, y0, z - slab))
+        val south = listOf(at(x0, y1, z), at(x1, y1, z), at(x1, y1, z - slab), at(x0, y1, z - slab))
+        val north = listOf(at(x0, y0, z), at(x1, y0, z), at(x1, y0, z - slab), at(x0, y0, z - slab))
+        for ((normal, wall) in listOf(
+            (1f to 0f) to east,
+            (-1f to 0f) to west,
+            (0f to 1f) to south,
+            (0f to -1f) to north,
+        )) {
+            if (!facing(normal.first, normal.second)) continue
+            val path = towerPath(wall[0], wall[1], wall[2], wall[3])
+            scope.drawPath(path, accent.copy(alpha = 0.10f * tie * glow))
+            val lipStart = wall[0].position
+            val lipEnd = wall[1].position
+            scope.drawLine(accent.copy(alpha = 0.38f * tie * glow), lipStart, lipEnd, dp * 1.1f, cap = StrokeCap.Round)
+        }
+
+        // the deck itself
+        val plate = towerPath(at(x0, y0, z), at(x1, y0, z), at(x1, y1, z), at(x0, y1, z))
+        val center = at(district.centerX, district.centerY, z)
+        val glowRadius = (at(x1, y1, z).position - center.position).getDistance().coerceAtLeast(1f)
+        scope.drawPath(
+            plate,
+            Brush.radialGradient(
+                colors = listOf(
+                    accent.copy(alpha = (if (selected) 0.20f else 0.09f) * tie),
+                    Color(0xFF07061A).copy(alpha = 0.94f * tie),
+                ),
+                center = center.position,
+                radius = glowRadius,
+            ),
         )
-        if (i == 0) path.moveTo(projected.position.x, projected.position.y)
-        else path.lineTo(projected.position.x, projected.position.y)
+
+        // street grid
+        for (step in 1..3) {
+            val f = step / 4f
+            val across = y0 + (y1 - y0) * f
+            scope.drawLine(
+                accent.copy(alpha = 0.10f * tie),
+                at(x0, across, z).position,
+                at(x1, across, z).position,
+                dp * 0.6f,
+            )
+            val along = x0 + (x1 - x0) * f
+            scope.drawLine(
+                accent.copy(alpha = 0.10f * tie),
+                at(along, y0, z).position,
+                at(along, y1, z).position,
+                dp * 0.6f,
+            )
+        }
+
+        // neon rim, brighter on the chosen district
+        val pulse = 0.5f + 0.5f * sin(now * 1.6f)
+        scope.drawPath(plate, accent.copy(alpha = 0.10f * tie), style = Stroke(dp * 4f))
+        scope.drawPath(
+            plate,
+            accent.copy(alpha = (0.34f + 0.22f * pulse) * tie * glow),
+            style = Stroke(dp * (if (selected) 1.6f else 1.1f)),
+        )
     }
-    drawPath(path = path, color = color, style = Stroke(strokeWidth))
+
+    fun cars(district: VibeDistrict, alpha: Float) {
+        if (alpha <= 0.02f) return
+        val z = district.z + 0.004f
+        for (car in district.cars) {
+            val speed = car.speed * if (car.clockwise) -1f else 1f
+            val angle = (car.phase + now * speed) * 2f * PI.toFloat()
+            val x = district.centerX + cos(angle) * car.radius
+            val y = district.centerY - sin(angle) * car.radius * 0.72f
+            val tail = angle - 0.20f * if (car.clockwise) -1f else 1f
+            val x2 = district.centerX + cos(tail) * car.radius
+            val y2 = district.centerY - sin(tail) * car.radius * 0.72f
+            val head = at(x, y, z).position
+            val behind = at(x2, y2, z).position
+            val width = (car.size * scale * 0.85f).coerceIn(dp * 1.1f, dp * 3.4f)
+            scope.drawLine(car.color.copy(alpha = 0.22f * alpha), behind, head, width * 3.4f, cap = StrokeCap.Round)
+            scope.drawLine(car.color.copy(alpha = 0.85f * alpha), behind, head, width, cap = StrokeCap.Round)
+            scope.drawCircle(Color.White.copy(alpha = 0.75f * alpha), width * 0.55f, head)
+        }
+    }
+
+    fun bridges(
+        edges: List<Pair<VibeStar, VibeStar>>,
+        mood: VibeMood,
+        alpha: Float,
+        selectedSongId: String?,
+        playingSongId: String?,
+    ) {
+        if (alpha <= 0.02f) return
+        for ((a, b) in edges) {
+            if (a.mood != mood || b.mood != mood) continue
+            val lit = selectedSongId != null && (a.song.id == selectedSongId || b.song.id == selectedSongId) ||
+                playingSongId != null && (a.song.id == playingSongId || b.song.id == playingSongId)
+            val start = at(a.x, a.y, a.z).position
+            val end = at(b.x, b.y, b.z).position
+            if (start.x < -60f || start.x > scope.size.width + 60f || start.y < -60f || start.y > scope.size.height + 60f) continue
+            if (end.x < -60f || end.x > scope.size.width + 60f || end.y < -60f || end.y > scope.size.height + 60f) continue
+            val color = lerp(a.color, b.color, 0.5f)
+            scope.drawLine(
+                color.copy(alpha = (if (lit) 0.42f else 0.09f) * alpha),
+                start,
+                end,
+                dp * (if (lit) 1.2f else 0.7f),
+                cap = StrokeCap.Round,
+            )
+        }
+    }
+
+    fun building(building: VibeBuilding, selected: Boolean, playing: Boolean, focus: Boolean) {
+        val star = building.star
+        val roofPoint = at(building.baseX, building.baseY, building.topZ)
+        // a tower far outside the view is skipped before any of its faces are built
+        if (roofPoint.position.x < -80f || roofPoint.position.x > scope.size.width + 80f ||
+            roofPoint.position.y < -80f || roofPoint.position.y > scope.size.height + 80f
+        ) return
+
+        val w = building.width
+        val x = building.baseX
+        val y = building.baseY
+        val baseZ = building.baseZ
+        val topZ = building.topZ
+        val tie = if (focus) 1f else 0.10f
+        val color = star.color
+        val seedPhase = (building.seed and 0xFF) / 255f * 2f * PI.toFloat()
+        val flicker = 0.80f + 0.20f * sin(now * 1.35f + seedPhase)
+        val dark = lerp(Color(0xFF07061A), color, 0.18f)
+        val lit = lerp(Color(0xFF0E0C2C), color, 0.55f)
+        val heightPx = at(x, y, baseZ).position.y - roofPoint.position.y
+        // from across the map a tower is a few pixels tall: a body and a light, no lit floors and no outlines
+        val detailed = heightPx > dp * 16f
+
+        if (detailed) {
+            val topLeftBack = at(x - w, y - w, topZ)
+            val topRightBack = at(x + w, y - w, topZ)
+            val topRightFront = at(x + w, y + w, topZ)
+            val topLeftFront = at(x - w, y + w, topZ)
+
+            fun wall(a: VibeProjected, b: VibeProjected, bottomA: VibeProjected, bottomB: VibeProjected) {
+                val path = towerPath(bottomA, bottomB, b, a)
+                val topY = min(a.position.y, b.position.y)
+                val bottomY = max(bottomA.position.y, bottomB.position.y)
+                scope.drawPath(
+                    path,
+                    Brush.verticalGradient(
+                        colors = listOf(lit.copy(alpha = 0.66f * tie), dark.copy(alpha = 0.88f * tie)),
+                        startY = topY,
+                        endY = bottomY.coerceAtLeast(topY + 1f),
+                    ),
+                )
+                scope.drawPath(path, color.copy(alpha = 0.34f * tie), style = Stroke(dp * 0.8f))
+                // lit floors: a thin horizontal strip or two, enough to read as windows from across the map
+                for (v in floatArrayOf(0.34f, 0.68f)) {
+                    scope.drawLine(
+                        color.copy(alpha = 0.30f * tie * flicker),
+                        mixOffset(bottomA.position, a.position, v),
+                        mixOffset(bottomB.position, b.position, v),
+                        dp * 0.85f,
+                        cap = StrokeCap.Round,
+                    )
+                }
+            }
+
+            if (facing(1f, 0f)) {
+                wall(topRightBack, topRightFront, at(x + w, y - w, baseZ), at(x + w, y + w, baseZ))
+            }
+            if (facing(-1f, 0f)) {
+                wall(topLeftFront, topLeftBack, at(x - w, y + w, baseZ), at(x - w, y - w, baseZ))
+            }
+            if (facing(0f, 1f)) {
+                wall(topRightFront, topLeftFront, at(x + w, y + w, baseZ), at(x - w, y + w, baseZ))
+            }
+            if (facing(0f, -1f)) {
+                wall(topLeftBack, topRightBack, at(x - w, y - w, baseZ), at(x + w, y - w, baseZ))
+            }
+
+            if (camZ > 0f) {
+                val roof = towerPath(topLeftBack, topRightBack, topRightFront, topLeftFront)
+                scope.drawPath(roof, lerp(dark, color, 0.32f).copy(alpha = 0.96f * tie))
+                scope.drawPath(roof, color.copy(alpha = 0.55f * tie), style = Stroke(dp * 0.7f))
+            }
+        }
+
+        // the song's own light on the roof
+        val depthScale = roofPoint.scale.coerceIn(0.82f, 1.32f)
+        val baseRadius = star.radius * dp * (0.9f + 0.16f * (zoom - 1f).coerceIn(0f, 1.4f)) * depthScale
+        val phase = (star.song.id.hashCode() and 0xFF) / 255f * (2f * PI.toFloat())
+        val pulse = 0.86f + 0.14f * sin(now * 1.15f + phase)
+
+        if (playing) {
+            val live = 0.5f + 0.5f * sin(now * 2.6f + phase)
+            scope.drawCircle(
+                Color(0xFF8FE9FF).copy(alpha = 0.18f * tie * (0.55f + 0.45f * live)),
+                baseRadius * (5.2f + live * 1.6f),
+                roofPoint.position,
+            )
+            scope.drawCircle(
+                Color.White.copy(alpha = 0.82f * tie),
+                baseRadius * (2.8f + live * 0.8f),
+                roofPoint.position,
+                style = Stroke(dp * 1.3f),
+            )
+        }
+        if (selected) {
+            scope.drawCircle(color.copy(alpha = 0.16f * pulse), baseRadius * 5.2f, roofPoint.position)
+        }
+        scope.drawCircle(color.copy(alpha = 0.10f * tie * pulse), baseRadius * 3.4f, roofPoint.position)
+        scope.drawCircle(color.copy(alpha = 0.24f * tie * pulse), baseRadius * 1.9f, roofPoint.position)
+        scope.drawCircle(color.copy(alpha = 0.94f * tie), baseRadius, roofPoint.position)
+        scope.drawCircle(Color.White.copy(alpha = 0.62f * tie), baseRadius * 0.34f, roofPoint.position)
+        if (star.liked) {
+            scope.drawCircle(
+                Color.White.copy(alpha = 0.52f * tie),
+                baseRadius * 0.52f,
+                roofPoint.position,
+                style = Stroke(dp * 0.8f),
+            )
+        }
+        if (selected) {
+            val ring = baseRadius * 2.7f + (1.2f + 1.6f * pulse)
+            scope.drawCircle(
+                Color.White.copy(alpha = 0.82f),
+                ring,
+                roofPoint.position,
+                style = Stroke(dp * 1.3f),
+            )
+        }
+    }
 }
 
-private fun DrawScope.drawVibeAxis(
-    projection: VibeProjection,
-    x1: Float,
-    y1: Float,
-    z1: Float,
-    x2: Float,
-    y2: Float,
-    z2: Float,
-    color: Color,
-    strokeWidth: Float,
-) {
-    val start = projection.project(x1, y1, z1).position
-    val end = projection.project(x2, y2, z2).position
-    drawLine(color.copy(alpha = 0.05f), start, end, strokeWidth * 3.2f, cap = StrokeCap.Round)
-    drawLine(color.copy(alpha = 0.20f), start, end, strokeWidth, cap = StrokeCap.Round)
-    drawCircle(color.copy(alpha = 0.55f), strokeWidth * 1.5f, end)
+private fun mixOffset(start: Offset, end: Offset, fraction: Float): Offset =
+    Offset(start.x + (end.x - start.x) * fraction, start.y + (end.y - start.y) * fraction)
+
+private fun distanceToSegment(point: Offset, start: Offset, end: Offset): Float {
+    val dx = end.x - start.x
+    val dy = end.y - start.y
+    val lengthSquared = dx * dx + dy * dy
+    if (lengthSquared <= 0.0001f) return (point - start).getDistance()
+    val t = (((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared).coerceIn(0f, 1f)
+    return (point - Offset(start.x + dx * t, start.y + dy * t)).getDistance()
 }
 
 private class DustStar(

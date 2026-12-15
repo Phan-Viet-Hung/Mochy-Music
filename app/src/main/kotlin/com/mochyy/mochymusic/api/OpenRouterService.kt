@@ -251,4 +251,72 @@ Output MUST be a JSON array with EXACTLY $lineCount strings."""
         }
         return@withContext Result.failure(Exception("Max retries exceeded"))
     }
+
+    /** One plain chat completion, for the lyrics writer and anything else that needs text rather than a translation table. */
+    suspend fun complete(
+        systemPrompt: String,
+        userPrompt: String,
+        apiKey: String,
+        baseUrl: String,
+        model: String,
+        maxTokens: Int = 4_096,
+        temperature: Double = 0.2,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val resolvedUrl = baseUrl.trim().ifBlank { "https://openrouter.ai/api/v1/chat/completions" }.toHttpUrlOrNull()
+        if (resolvedUrl == null || !TranslationProviders.allowsUrl(resolvedUrl)) {
+            return@withContext Result.failure(Exception("The API address must use HTTPS (plain http only works for your own computer or home network)"))
+        }
+        val messages = JSONArray().apply {
+            put(JSONObject().apply {
+                put("role", "system")
+                put("content", systemPrompt)
+            })
+            put(JSONObject().apply {
+                put("role", "user")
+                put("content", userPrompt)
+            })
+        }
+        val jsonBody = JSONObject().apply {
+            if (model.isNotBlank()) put("model", model)
+            put("messages", messages)
+            put("temperature", temperature)
+            put("max_tokens", maxTokens)
+        }
+        var attempt = 0
+        while (attempt < 3) {
+            try {
+                val request = Request.Builder()
+                    .url(resolvedUrl)
+                    .apply { if (apiKey.isNotBlank()) addHeader("Authorization", "Bearer ${apiKey.trim()}") }
+                    .addHeader("Content-Type", "application/json")
+                    .addHeader("HTTP-Referer", "https://github.com/realidkroo/Mochy-Music")
+                    .addHeader("X-Title", "mochy")
+                    .post(jsonBody.toString().toRequestBody(JSON))
+                    .build()
+                val response = client.newCall(request).execute()
+                val body = response.body?.string()
+                if (!response.isSuccessful) {
+                    if (response.code >= 500) {
+                        attempt++
+                        kotlinx.coroutines.delay(1_000L * attempt)
+                        continue
+                    }
+                    val message = runCatching {
+                        JSONObject(body ?: "").optJSONObject("error")?.optString("message")
+                    }.getOrNull() ?: "HTTP ${response.code}: ${response.message}"
+                    return@withContext Result.failure(Exception(message))
+                }
+                val content = body?.let {
+                    JSONObject(it).optJSONArray("choices")?.optJSONObject(0)
+                        ?.optJSONObject("message")?.optString("content")
+                }?.trim()
+                if (!content.isNullOrBlank()) return@withContext Result.success(content)
+            } catch (e: Exception) {
+                if (attempt >= 2) return@withContext Result.failure(e)
+            }
+            attempt++
+            kotlinx.coroutines.delay(1_000L * attempt)
+        }
+        Result.failure(Exception("The AI service did not answer"))
+    }
 }
