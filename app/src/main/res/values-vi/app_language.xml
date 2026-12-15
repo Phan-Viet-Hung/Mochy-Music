@@ -19,7 +19,7 @@
     <string name="lyrics_ai_listening">AI đang nghe bài hát… %1$d%%</string>
     <string name="lyrics_ai_try">Để AI nghe và viết lời</string>
     <string name="settings_ai_voice">Cài đặt AI nghe nhạc</string>
-    <string name="settings_ai_voice_desc">Mochy nghe chính bản thu rồi viết lời đã hát kèm mốc thời gian từng chữ. Nó dùng chung nhà cung cấp AI với phần dịch, qua một mô hình speech-to-text; với OpenRouter, openai/whisper-large-v3 chạy được ngay.</string>
+    <string name="settings_ai_voice_desc">Mochy nghe chính bản thu rồi viết lời đã hát kèm mốc thời gian từng chữ. Nó dùng chung nhà cung cấp AI với phần dịch, qua một mô hình speech-to-text; OpenRouter, OpenAI, Groq và Mistral đều nghe được, để trống mô hình thì dùng mặc định của nhà cung cấp.</string>
     <string name="settings_ai_voice_key">Khóa API của nhà cung cấp AI</string>
     <string name="settings_ai_voice_model">Mô hình speech-to-text (để trống dùng mặc định)</string>
     <string name="lyrics_ai_none">Không nghe được gì trong bài này và cũng không có phụ đề để dự phòng</string>

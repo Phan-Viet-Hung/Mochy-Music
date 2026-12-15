@@ -8,8 +8,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
@@ -42,6 +44,19 @@ object SpeechToText {
             .build()
     }
     private val JSON = "application/json; charset=utf-8".toMediaType()
+
+    /**
+     * The speech-to-text model a provider serves by default.
+     *
+     * Every provider names its model differently, so a blank setting means this list rather than one name that only
+     * fits the provider it was written for.
+     */
+    fun defaultModel(provider: String): String = when (provider) {
+        "OpenRouter" -> "openai/whisper-large-v3"
+        "Groq" -> "whisper-large-v3"
+        "Mistral" -> "voxtral-mini-latest"
+        else -> "whisper-1"
+    }
 
     /** The transcription address for a chat endpoint: the AI provider's own base, with its own last part swapped. */
     fun endpoint(chatUrl: String): String {
@@ -76,12 +91,18 @@ object SpeechToText {
         if (audio.isEmpty() || model.isBlank()) return@withContext null
 
         val encoded = Base64.encodeToString(audio, Base64.NO_WRAP)
-        val variants = listOf(
-            body(encoded, format, model, prompt, language, words = true),
-            body(encoded, format, model, prompt, language, words = false),
-        )
-        for (json in variants) {
-            val answer = post(url.toString(), apiKey, json) ?: continue
+        // OpenRouter reads the base64 json shape, the OpenAI compatible providers read a form upload; the shape the
+        // address is known for goes first and the other one after it, then without word times in case that is what
+        // the model objects to
+        val jsonAttempts = listOf(true, false).map { words ->
+            body(encoded, format, model, prompt, language, words).toRequestBody(JSON)
+        }
+        val formAttempts = listOf(true, false).map { words ->
+            multipart(audio, format, model, prompt, language, words)
+        }
+        val attempts = if (url.host.endsWith(OpenRouterHost)) jsonAttempts + formAttempts else formAttempts + jsonAttempts
+        for (requestBody in attempts) {
+            val answer = post(url.toString(), apiKey, requestBody) ?: continue
             parse(answer)?.let { return@withContext it }
         }
         null
@@ -107,11 +128,32 @@ object SpeechToText {
         if (!language.isNullOrBlank()) put("language", language)
     }.toString()
 
-    private fun post(url: String, apiKey: String, json: String): String? = runCatching {
+    // the same request as an OpenAI style form upload: the file, the model, and the word times asked for as a list
+    private fun multipart(
+        audio: ByteArray,
+        format: String,
+        model: String,
+        prompt: String?,
+        language: String?,
+        words: Boolean,
+    ): RequestBody {
+        val builder = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("model", model)
+            .addFormDataPart("response_format", "verbose_json")
+            .addFormDataPart("temperature", "0")
+            .addFormDataPart("file", "audio.$format", audio.toRequestBody("audio/$format".toMediaType()))
+        if (words) builder.addFormDataPart("timestamp_granularities[]", "word")
+        if (!prompt.isNullOrBlank()) builder.addFormDataPart("prompt", prompt.take(900))
+        if (!language.isNullOrBlank()) builder.addFormDataPart("language", language)
+        return builder.build()
+    }
+
+    private fun post(url: String, apiKey: String, body: RequestBody): String? = runCatching {
         val request = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $apiKey")
-            .post(json.toRequestBody(JSON))
+            .post(body)
             .build()
         client.newCall(request).execute().use { response ->
             val text = response.body.string()
@@ -156,4 +198,6 @@ object SpeechToText {
         }
         return list
     }
+
+    private const val OpenRouterHost = "openrouter.ai"
 }

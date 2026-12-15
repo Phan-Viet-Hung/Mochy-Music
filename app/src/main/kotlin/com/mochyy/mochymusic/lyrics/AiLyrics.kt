@@ -192,9 +192,7 @@ object AiLyrics {
         val endpoint = SpeechToText.endpoint(
             TranslationProviders.chatUrl(providerId, preferences[OpenRouterBaseUrlKey].orEmpty()),
         )
-        val model = preferences[AiSttModelKey].orEmpty().ifBlank {
-            if (providerId == "OpenRouter") DefaultSttModel else "whisper-1"
-        }
+        val model = preferences[AiSttModelKey].orEmpty().ifBlank { SpeechToText.defaultModel(providerId) }
         // the title and artist bias names and spellings the model might otherwise guess at
         val prompt = listOf(mediaMetadata.title, mediaMetadata.artists.joinToString { it.name })
             .filter { it.isNotBlank() }
@@ -229,7 +227,9 @@ object AiLyrics {
                 // word times are the good answer; sentence times or one plain transcript are spread over their span
                 val pieces = when {
                     result.words.isEmpty() -> spreadWords(result.segments)
-                    result.words.size == 1 && result.words[0].endMs <= result.words[0].startMs -> spreadWords(result.words)
+                    // a model that answered with one untimed block still gets spread over the slice it heard
+                    result.words.size == 1 && result.words[0].endMs <= result.words[0].startMs ->
+                        spreadWords(listOf(SpeechToText.Word(result.words[0].text, 0L, chunk.endMs - chunk.startMs)))
                     else -> result.words
                 }
                 // the head of every slice after the first was already heard at the end of the one before it
@@ -555,8 +555,7 @@ object AiLyrics {
     private const val MergeGapMs = 900L
     private const val MissRetryMs = 10 * 60_000L
 
-    // listening: the model, the shortest stretch worth keeping, and how the heard words are folded into lines
-    private const val DefaultSttModel = "openai/whisper-large-v3"
+    // listening: the shortest stretch worth keeping, and how the heard words are folded into lines
     private const val MinHeardWords = 12
     private const val MinWordMs = 120L
     private const val BoundarySkipMs = 1_200L

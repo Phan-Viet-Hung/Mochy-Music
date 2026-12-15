@@ -20,7 +20,7 @@
     <string name="lyrics_ai_none">Nothing could be heard in this song, and it has no captions to fall back on</string>
     <string name="lyrics_ai_listening">AI is listening to the song… %1$d%%</string>
     <string name="settings_ai_voice">AI listening setup</string>
-    <string name="settings_ai_voice_desc">Mochy hears the recording and writes the sung words with per-word timing. It uses the same AI provider as translation with a speech-to-text model; on OpenRouter, openai/whisper-large-v3 works straight away.</string>
+    <string name="settings_ai_voice_desc">Mochy hears the recording and writes the sung words with per-word timing. It uses the same AI provider as translation with a speech-to-text model; OpenRouter, OpenAI, Groq and Mistral can listen, and a blank model picks that provider\'s own default.</string>
     <string name="settings_ai_voice_key">AI provider API key</string>
     <string name="settings_ai_voice_model">Speech-to-text model (blank for the default)</string>
     <string name="settings_lyrics_sources">Lyrics sources</string>

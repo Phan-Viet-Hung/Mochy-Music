@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import com.mochyy.mochymusic.R
 import com.mochyy.mochymusic.constants.AiLyricsKey
+import com.mochyy.mochymusic.constants.AiProviderKey
 import com.mochyy.mochymusic.constants.AiSttModelKey
 import com.mochyy.mochymusic.constants.CanvasBestQualityKey
 import com.mochyy.mochymusic.constants.CanvasThumbnailAnimationKey
@@ -124,6 +125,7 @@ private fun lyricsItems(): List<SettingsItem> {
     val (syncLyricsToVideo, onSyncLyricsToVideoChange) = rememberPreference(SyncLyricsToVideoKey, defaultValue = true)
     val (aiLyrics, onAiLyricsChange) = rememberPreference(AiLyricsKey, defaultValue = true)
     val (sttModel, onSttModelChange) = rememberPreference(AiSttModelKey, defaultValue = "")
+    val (aiProvider, _) = rememberPreference(AiProviderKey, defaultValue = "OpenRouter")
     val (aiKey, onAiKeyChange) = rememberPreference(com.mochyy.mochymusic.constants.OpenRouterApiKey, defaultValue = "")
     var showVoice by remember { mutableStateOf(false) }
     val (romanizeAsMain, onRomanizeAsMainChange) = rememberPreference(LyricsRomanizeAsMainKey, defaultValue = false)
@@ -264,7 +266,7 @@ private fun lyricsItems(): List<SettingsItem> {
                 value = sttModel,
                 onValueChange = { onSttModelChange(it.trim()) },
                 label = { Text(stringResource(R.string.settings_ai_voice_model)) },
-                placeholder = { Text("openai/whisper-large-v3") },
+                placeholder = { Text(com.mochyy.mochymusic.api.SpeechToText.defaultModel(aiProvider)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
