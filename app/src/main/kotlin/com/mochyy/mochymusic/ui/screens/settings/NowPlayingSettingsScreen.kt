@@ -1,11 +1,14 @@
 package com.mochyy.mochymusic.ui.screens.settings
 
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -14,14 +17,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import com.mochyy.mochymusic.R
 import com.mochyy.mochymusic.constants.AiLyricsKey
+import com.mochyy.mochymusic.constants.AiSttModelKey
 import com.mochyy.mochymusic.constants.CanvasBestQualityKey
 import com.mochyy.mochymusic.constants.CanvasThumbnailAnimationKey
 import com.mochyy.mochymusic.constants.CanvasWifiOnlyKey
@@ -116,6 +123,9 @@ private fun lyricsItems(): List<SettingsItem> {
     val (youtubeTranslations, onYoutubeTranslationsChange) = rememberPreference(YouTubeCaptionTranslationKey, defaultValue = true)
     val (syncLyricsToVideo, onSyncLyricsToVideoChange) = rememberPreference(SyncLyricsToVideoKey, defaultValue = true)
     val (aiLyrics, onAiLyricsChange) = rememberPreference(AiLyricsKey, defaultValue = true)
+    val (sttModel, onSttModelChange) = rememberPreference(AiSttModelKey, defaultValue = "")
+    val (aiKey, onAiKeyChange) = rememberPreference(com.mochyy.mochymusic.constants.OpenRouterApiKey, defaultValue = "")
+    var showVoice by remember { mutableStateOf(false) }
     val (romanizeAsMain, onRomanizeAsMainChange) = rememberPreference(LyricsRomanizeAsMainKey, defaultValue = false)
     val (highBloom, onHighBloomChange) = rememberPreference(LyricsHighBloomKey, defaultValue = true)
     val (softLight, onSoftLightChange) = rememberPreference(LyricsSoftLightKey, defaultValue = true)
@@ -147,6 +157,16 @@ private fun lyricsItems(): List<SettingsItem> {
             checked = aiLyrics,
             onCheckedChange = onAiLyricsChange,
             description = stringResource(R.string.settings_ai_lyrics_desc),
+        ),
+        SettingsItem(
+            title = { Text(stringResource(R.string.settings_ai_voice)) },
+            highlightKey = "AI listening voice",
+            searchText = stringResource(R.string.settings_ai_voice),
+            icon = painterResource(R.drawable.sparks),
+            iconShape = CircleShape,
+            isVisible = aiLyrics,
+            isSubOption = true,
+            onClick = { showVoice = true },
         ),
         switchItem(
             key = "Romanisation as the main line",
@@ -215,6 +235,41 @@ private fun lyricsItems(): List<SettingsItem> {
             isSubOption = true,
         ),
     )
+    if (showVoice) {
+        com.mochyy.mochymusic.ui.component.DefaultDialog(
+            onDismiss = { showVoice = false },
+            title = { Text(stringResource(R.string.settings_ai_voice)) },
+            buttons = {
+                TextButton(onClick = { showVoice = false }) {
+                    Text(stringResource(android.R.string.ok))
+                }
+            },
+        ) {
+            Text(
+                text = stringResource(R.string.settings_ai_voice_desc),
+                color = Color.White.copy(alpha = 0.66f),
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+            )
+            Spacer(Modifier.height(14.dp))
+            OutlinedTextField(
+                value = aiKey,
+                onValueChange = { onAiKeyChange(it.trim()) },
+                label = { Text(stringResource(R.string.settings_ai_voice_key)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = sttModel,
+                onValueChange = { onSttModelChange(it.trim()) },
+                label = { Text(stringResource(R.string.settings_ai_voice_model)) },
+                placeholder = { Text("openai/whisper-large-v3") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
 }
 
 @Composable

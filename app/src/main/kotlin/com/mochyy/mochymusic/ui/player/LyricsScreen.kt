@@ -237,6 +237,8 @@ fun LyricsScreen(
     val viewModel: LyricsScreenViewModel = hiltViewModel()
     val aiWorking by viewModel.aiWorking.collectAsState()
     val aiEmpty by viewModel.aiEmpty.collectAsState()
+    // how much of the recording the listening model has heard, so a long song does not look stuck
+    val listenProgress by com.mochyy.mochymusic.lyrics.AiLyrics.listenProgress.collectAsState()
     val density = LocalDensity.current
 
     val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
@@ -645,8 +647,13 @@ fun LyricsScreen(
                         )
                         if (aiWorking) {
                             Spacer(Modifier.height(12.dp))
+                            val heard = listenProgress
                             Text(
-                                text = stringResource(R.string.lyrics_ai_working),
+                                text = if (heard != null && heard > 0.01f) {
+                                    stringResource(R.string.lyrics_ai_listening, (heard * 100).toInt().coerceIn(1, 100))
+                                } else {
+                                    stringResource(R.string.lyrics_ai_working)
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White.copy(alpha = 0.55f),
                                 textAlign = TextAlign.Center,

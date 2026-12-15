@@ -1321,6 +1321,22 @@ class MusicService :
         super.onCreate()
         isRunning = true
 
+        // the AI lyricist can read any song the player can: a youtube id, a cached stream or a local file
+        com.mochyy.mochymusic.lyrics.AiLyricsAudio.install(
+            factory = { createDataSourceFactory() },
+            resolver = { id, localUri ->
+                runCatching {
+                    val current = player.currentMediaItem
+                    if (current != null && current.mediaId == id) {
+                        lyricsAudioSource(current)
+                    } else {
+                        val uri = localUri?.takeIf { it.isNotBlank() }?.toUri() ?: id.toUri()
+                        uri to id
+                    }
+                }.getOrNull()
+            },
+        )
+
         playerInitialized.value = false
 
         try {

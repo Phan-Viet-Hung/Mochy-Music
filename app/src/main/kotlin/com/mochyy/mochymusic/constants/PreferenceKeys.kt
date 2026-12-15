@@ -1022,6 +1022,8 @@ val LyricsRomanizeCyrillicByLineKey = booleanPreferencesKey("lyricsRomanizeCyril
 val TranslateLyricsKey = booleanPreferencesKey("translateLyrics")
 // write timed lyrics from a song's own captions when no source has them, or when saved lyrics do not fit the words
 val AiLyricsKey = booleanPreferencesKey("aiLyrics")
+// the speech-to-text model that hears the song itself, blank means the provider's own default
+val AiSttModelKey = stringPreferencesKey("aiSttModel")
 val OpenRouterApiKey = stringPreferencesKey("openRouterApiKey")
 val AiProviderKey = stringPreferencesKey("aiProvider")
 val OpenRouterBaseUrlKey = stringPreferencesKey("openRouterBaseUrl")

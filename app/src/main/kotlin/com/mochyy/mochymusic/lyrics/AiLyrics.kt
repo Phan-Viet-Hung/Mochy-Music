@@ -1,15 +1,19 @@
-// the lyricist: when a song has no lyrics, or its lyrics do not fit the video's own captions, it listens to
-// the caption track, turns the spoken words into timed lines, and lets the chosen AI clean them up without inventing any
+// the lyricist: when a song has no lyrics, or its lyrics do not fit what is being sung, it listens to the recording
+// itself first and writes the words with their own times so each one lights up as it is heard; the video's captions
+// are the fallback when no listening model is set up or there is no voice to hear
 
 package com.mochyy.mochymusic.lyrics
 
 import android.content.Context
 import android.util.LruCache
+import androidx.datastore.preferences.core.Preferences
 import com.mochyy.mochymusic.api.OpenRouterService
+import com.mochyy.mochymusic.api.SpeechToText
 import com.mochyy.mochymusic.api.TranslationProviders
 import com.mochyy.mochymusic.backend.CatalogBackend
 import com.mochyy.mochymusic.constants.AiLyricsKey
 import com.mochyy.mochymusic.constants.AiProviderKey
+import com.mochyy.mochymusic.constants.AiSttModelKey
 import com.mochyy.mochymusic.constants.DeeplApiKey
 import com.mochyy.mochymusic.constants.OpenRouterApiKey
 import com.mochyy.mochymusic.constants.OpenRouterBaseUrlKey
@@ -23,28 +27,44 @@ import com.mochyy.mochymusic.ui.player.findOfficialMusicVideoId
 import com.mochyy.mochymusic.utils.OfflineMode
 import com.mochyy.mochymusic.utils.dataStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import java.io.File
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.min
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 object AiLyrics {
     /** The provider name saved beside a generated row, so the source picker can show where it came from. */
     const val ProviderName = "Mochy AI"
 
     private class TimedLine(val startMs: Long, var endMs: Long, var text: String)
 
+    private class HeardWord(val text: String, var startMs: Long, var endMs: Long)
+
     // a song that had nothing to listen to is left alone for a while instead of asking the captions again on every play
     private val misses = LruCache<String, Long>(96)
 
+    // 0..1 while the recording is being read, null when nothing is being listened to; the lyrics page shows it
+    private val _listenProgress = MutableStateFlow<Float?>(null)
+    val listenProgress: StateFlow<Float?> = _listenProgress.asStateFlow()
+
     /**
-     * Writes timed lyrics for [mediaMetadata] from the song's own captions.
+     * Writes lyrics for [mediaMetadata] the way they are really sung.
+     *
+     * It listens to the recording itself first: a speech-to-text model writes the words with their own start and end
+     * times, so the lyrics page can sweep each word as it is heard. When no listening model is set up, or nothing
+     * singable came through, the video's own captions are used instead.
      *
      * [existingLyrics] is the best lyrics a provider already found. They are kept unless they are missing, untimed,
-     * or (for a music video) clearly disagree with the words in its captions. [force] skips that judgement and the
-     * short miss cache, for the listener asking by hand.
+     * or clearly disagree with what was heard. [force] skips that judgement and the short miss cache, for the listener
+     * asking by hand.
      */
     suspend fun generate(
         context: Context,
@@ -53,7 +73,8 @@ object AiLyrics {
         force: Boolean = false,
     ): LyricsWithProvider? = withContext(Dispatchers.IO) {
         if (OfflineMode.isOn) return@withContext null
-        if (!force && context.dataStore.data.first()[AiLyricsKey] == false) return@withContext null
+        val preferences = context.dataStore.data.first()
+        if (!force && preferences[AiLyricsKey] == false) return@withContext null
 
         val existing = existingLyrics
             ?.takeIf { it.isNotBlank() && it != LyricsEntity.LYRICS_NOT_FOUND && it != LyricsHelper.NoConnectionProvider }
@@ -65,6 +86,18 @@ object AiLyrics {
             if (missedAt != null && System.currentTimeMillis() - missedAt < MissRetryMs) return@withContext null
         }
 
+        // 1. the song itself
+        when (val heard = listen(context, preferences, mediaMetadata, existing, force)) {
+            is Listening.Wrote -> {
+                misses.remove(key)
+                return@withContext heard.lyrics
+            }
+            // what is saved already says the same words, so nothing is replaced
+            Listening.Agreed -> return@withContext null
+            Listening.Unavailable -> Unit
+        }
+
+        // 2. no model heard the song: the video's own captions
         val captions = captionsFor(mediaMetadata)
         val track = captions?.let(::chooseTrack)
         val cues = if (captions != null && track != null) VideoCaptionSource.cues(captions, track) else null
@@ -125,10 +158,221 @@ object AiLyrics {
     private fun needsRepair(mediaMetadata: MediaMetadata, existing: String): Boolean {
         val lines = LyricsUtils.parseLyrics(existing)
         if (lines.size < MinLines) return true
+        // word timed lines already light up word by word, so a music video's own copy is not replaced again and again
+        if (lines.any { !it.words.isNullOrEmpty() }) return false
         if (LyricsUtils.isUnsynced(lines)) return true
         // only a music video can be checked without searching for another video
         return mediaMetadata.isVideoSong
     }
+
+    /**
+     * Reads the recording with a speech-to-text model and writes an enhanced lrc: every line stamped, and every word
+     * stamped inside it so the renderer sweeps it as it is sung. Null whenever the recording could not be heard or the
+     * words in hand already fit, leaving the caller to try the captions.
+     */
+    private sealed interface Listening {
+        object Unavailable : Listening
+        object Agreed : Listening
+        class Wrote(val lyrics: LyricsWithProvider) : Listening
+    }
+
+    private suspend fun listen(
+        context: Context,
+        preferences: Preferences,
+        mediaMetadata: MediaMetadata,
+        existing: String?,
+        force: Boolean,
+    ): Listening {
+        if (!AiLyricsAudio.isReady()) return Listening.Unavailable
+        val providerId = preferences[AiProviderKey] ?: "OpenRouter"
+        val provider = TranslationProviders.of(providerId)
+        if (!provider.isAi) return Listening.Unavailable
+        val apiKey = preferences[OpenRouterApiKey].orEmpty()
+        if (!TranslationProviders.hasKeyFor(providerId, apiKey, preferences[DeeplApiKey].orEmpty())) return Listening.Unavailable
+        val endpoint = SpeechToText.endpoint(
+            TranslationProviders.chatUrl(providerId, preferences[OpenRouterBaseUrlKey].orEmpty()),
+        )
+        val model = preferences[AiSttModelKey].orEmpty().ifBlank {
+            if (providerId == "OpenRouter") DefaultSttModel else "whisper-1"
+        }
+        // the title and artist bias names and spellings the model might otherwise guess at
+        val prompt = listOf(mediaMetadata.title, mediaMetadata.artists.joinToString { it.name })
+            .filter { it.isNotBlank() }
+            .joinToString(" - ")
+            .take(220)
+
+        _listenProgress.value = 0f
+        // one folder per song, so two runs never delete each other's slices
+        val dir = File(File(context.cacheDir, "ai-lyrics"), mediaMetadata.id.hashCode().toString())
+        val chunks = runCatching {
+            AiLyricsAudio.chunks(mediaMetadata, dir) { heard -> _listenProgress.value = heard * 0.35f }
+        }.getOrNull().orEmpty()
+        if (chunks.isEmpty()) {
+            _listenProgress.value = null
+            return Listening.Unavailable
+        }
+
+        val heard = ArrayList<HeardWord>()
+        try {
+            chunks.forEachIndexed { index, chunk ->
+                _listenProgress.value = 0.35f + 0.65f * index / chunks.size
+                val bytes = runCatching { chunk.file.readBytes() }.getOrNull() ?: return@forEachIndexed
+                val result = SpeechToText.transcribe(
+                    audio = bytes,
+                    format = "wav",
+                    endpoint = endpoint,
+                    apiKey = apiKey,
+                    model = model,
+                    prompt = prompt,
+                ) ?: return@forEachIndexed
+                chunk.file.delete()
+                // word times are the good answer; sentence times or one plain transcript are spread over their span
+                val pieces = when {
+                    result.words.isEmpty() -> spreadWords(result.segments)
+                    result.words.size == 1 && result.words[0].endMs <= result.words[0].startMs -> spreadWords(result.words)
+                    else -> result.words
+                }
+                // the head of every slice after the first was already heard at the end of the one before it
+                val skipBefore = if (index == 0) Long.MIN_VALUE else chunk.startMs + BoundarySkipMs
+                for (piece in pieces) {
+                    val start = chunk.startMs + piece.startMs
+                    if (start < skipBefore) continue
+                    val text = cleanWord(piece.text) ?: continue
+                    val end = (chunk.startMs + piece.endMs).coerceAtLeast(start + MinWordMs)
+                    heard += HeardWord(text, start, end)
+                }
+            }
+        } finally {
+            runCatching { dir.deleteRecursively() }
+            _listenProgress.value = null
+        }
+
+        if (heard.size < MinHeardWords) return Listening.Unavailable
+        heard.sortBy { it.startMs }
+        // never let two words start at once, the boundary overlap can otherwise leave them on the same instant
+        var previousStart = 0L
+        for (word in heard) {
+            if (word.startMs < previousStart) word.startMs = previousStart
+            previousStart = word.startMs + 30L
+        }
+        val ordered = heard
+
+        // lyrics already timed and saying the same words as the song are left alone
+        if (existing != null && !force) {
+            val existingLines = LyricsUtils.parseLyrics(existing)
+            if (existingLines.size >= MinLines && !LyricsUtils.isUnsynced(existingLines) && agrees(existingLines, ordered)) {
+                return Listening.Agreed
+            }
+        }
+
+        val lrc = toRichLrc(ordered)
+        if (lrc.isBlank()) return Listening.Unavailable
+        return Listening.Wrote(LyricsWithProvider(lrc, ProviderName))
+    }
+
+    // a model that only times whole sentences still gets word timing: each word takes its share of the sentence's span
+    private fun spreadWords(segments: List<SpeechToText.Word>): List<SpeechToText.Word> {
+        val spread = ArrayList<SpeechToText.Word>(segments.size * 6)
+        for (segment in segments) {
+            val pieces = segment.text.split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (pieces.isEmpty()) continue
+            if (pieces.size == 1 || segment.endMs <= segment.startMs) {
+                spread += segment
+                continue
+            }
+            val totalChars = pieces.sumOf { it.length }.coerceAtLeast(1)
+            val span = (segment.endMs - segment.startMs).coerceAtLeast(pieces.size * MinWordMs)
+            var at = segment.startMs
+            for (piece in pieces) {
+                val share = piece.length.toFloat() / totalChars
+                val end = (at + (span * share).toLong()).coerceAtMost(segment.endMs)
+                spread += SpeechToText.Word(piece, at, end)
+                at = end
+            }
+        }
+        return spread
+    }
+
+    private fun cleanWord(raw: String): String? {
+        var text = raw.replace('\n', ' ').replace('\r', ' ').trim()
+        text = text.replace(MusicNote, "").trim()
+        if (text.isBlank()) return null
+        // [Music], (Applause) and the like are not sung, so they never become a line
+        if (NoiseTag.matches(text) && text.trim('[', '(', '（', ']', ')', '）').lowercase(Locale.ROOT) in NoiseWords) return null
+        if (text.none { it.isLetterOrDigit() }) {
+            // punctuation alone still belongs to the word before it
+            return text
+        }
+        text = text.replace('<', ' ').replace('>', ' ').trim()
+        return text.ifBlank { null }
+    }
+
+    // whether the lines in hand say the same words as what was heard; tolerant, because a sung line never transcribes identically
+    private fun agrees(existing: List<LyricsEntry>, heard: List<HeardWord>): Boolean {
+        val written = existing.filter { !it.isBackground }.joinToString(" ") { it.text }
+        val sung = heard.joinToString(" ") { it.text }
+        if (written.length < 40 || sung.length < 40) return false
+        val a = tokens(written)
+        val b = tokens(sung)
+        if (a.isEmpty() || b.isEmpty()) return false
+        return a.intersect(b).size.toFloat() / min(a.size, b.size) >= AgreeRatio
+    }
+
+    private fun tokens(text: String): Set<String> = text.lowercase(Locale.ROOT)
+        .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+        .split(Regex("\\s+"))
+        .filter { it.length >= 2 }
+        .toSet()
+
+    // words folded into lines at the pauses between them, with a maximum length so a long breathless run still breaks
+    private fun groupLines(words: List<HeardWord>): List<List<HeardWord>> {
+        val lines = ArrayList<MutableList<HeardWord>>()
+        var current = ArrayList<HeardWord>()
+        for (word in words) {
+            val last = current.lastOrNull()
+            val gap = if (last == null) 0L else word.startMs - last.endMs
+            val length = current.sumOf { it.text.length + 1 }
+            val breakLine = last != null && (
+                gap > LineGapMs ||
+                    length + word.text.length > MaxLyricLineChars ||
+                    current.size >= MaxLineWords ||
+                    (last.text.endsSentence() && current.size >= MinLineWords)
+                )
+            if (breakLine) {
+                lines += current
+                current = ArrayList()
+            }
+            current += word
+        }
+        if (current.isNotEmpty()) lines += current
+        return lines
+    }
+
+    // enhanced lrc: [line time]<word time>word<word time>word, which the lyrics page renders word by word
+    private fun toRichLrc(words: List<HeardWord>): String = groupLines(words).take(MaxLines).joinToString("\n") { line ->
+        buildString {
+            append(stamp('[', line.first().startMs))
+            line.forEachIndexed { index, word ->
+                val first = word.text.firstOrNull()
+                if (index > 0 && (first == null || first !in AttachedPunctuation)) append(' ')
+                append(stamp('<', word.startMs))
+                append(word.text)
+            }
+        }
+    }
+
+    private fun stamp(open: Char, ms: Long): String {
+        val at = ms.coerceAtLeast(0L)
+        return "%c%02d:%02d.%02d".format(
+            Locale.ROOT,
+            open,
+            at / 60_000L,
+            (at / 1_000L) % 60L,
+            (at % 1_000L) / 10L,
+        )
+    }
+
+    private fun String.endsSentence(): Boolean = lastOrNull() in setOf('.', '!', '?', '…', '。', '！', '？')
 
     private fun linesFromCues(cues: List<CaptionCue>): List<TimedLine> {
         val merged = ArrayList<TimedLine>(cues.size)
@@ -292,8 +536,6 @@ object AiLyrics {
 
     private fun String.blankWords(): Int = count { it.isLetterOrDigit() }
 
-    private fun String.endsSentence(): Boolean = lastOrNull() in setOf('.', '!', '?', '…', '。', '！', '？')
-
     private val LeadingMarkers = Regex("""^\s*(>>|►|▶|[-–—]\s)+""")
     private val MusicNote = Regex("""[♪♫♬♩]+""")
     private val SpeakerPrefix = Regex("""^\s*[A-Z][\p{L} .'-]{1,20}:\s+""")
@@ -302,6 +544,7 @@ object AiLyrics {
         "music", "applause", "laughter", "laughs", "instrumental", "intro", "outro", "silence",
         "sound", "noise", "cheering", "audience", "nhạc", "vỗ tay", "im lặng",
     )
+    private val AttachedPunctuation = setOf(',', '.', ';', ':', '!', '?', '…', ')', ']', '}', '”', '’', '%')
 
     private const val MinLines = 4
     private const val MaxLines = 350
@@ -311,4 +554,15 @@ object AiLyrics {
     private const val SplitAtChars = 58
     private const val MergeGapMs = 900L
     private const val MissRetryMs = 10 * 60_000L
+
+    // listening: the model, the shortest stretch worth keeping, and how the heard words are folded into lines
+    private const val DefaultSttModel = "openai/whisper-large-v3"
+    private const val MinHeardWords = 12
+    private const val MinWordMs = 120L
+    private const val BoundarySkipMs = 1_200L
+    private const val LineGapMs = 650L
+    private const val MaxLineWords = 12
+    private const val MinLineWords = 4
+    private const val MaxLyricLineChars = 46
+    private const val AgreeRatio = 0.4f
 }
