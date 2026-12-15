@@ -147,5 +147,5 @@ object AiLyricsAudio {
     private const val MaxSongUs = 10 * 60 * 1_000_000L
     private const val Rate = 16_000
     private const val ChunkMs = 40_000
-    private const val OverlapMs = 2_000L
+    private const val OverlapMs = 2_000
 }
