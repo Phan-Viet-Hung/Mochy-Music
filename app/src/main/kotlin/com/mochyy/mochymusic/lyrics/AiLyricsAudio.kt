@@ -52,8 +52,8 @@ object AiLyricsAudio {
         output.mkdirs()
         output.listFiles()?.forEach { it.delete() }
 
-        val chunkSamples = ChunkMs * Rate / 1_000
-        val overlapSamples = OverlapMs * Rate / 1_000
+        val chunkSamples = (ChunkMs * Rate / 1_000).toInt()
+        val overlapSamples = (OverlapMs * Rate / 1_000).toInt()
         val buffer = ShortArray(chunkSamples + overlapSamples)
         val chunks = ArrayList<Chunk>()
         var filled = 0
