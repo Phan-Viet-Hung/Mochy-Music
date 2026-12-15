@@ -70,14 +70,12 @@ class DjVoice(context: Context) {
 
     /** Warms the engine up as soon as a station starts, so the first line is not swallowed by initialisation. */
     fun prepare() {
-        if (engine != null || preparing) {
+        if (_status.value == Status.UNAVAILABLE) {
             // a phone that had no voice can gain one while the app is open; try again, but not on every line
-            if (_status.value == Status.UNAVAILABLE && SystemClock.elapsedRealtime() - failedAt > RetryFailedMs) {
-                releaseEngine()
-                prepare()
-            }
-            return
+            if (SystemClock.elapsedRealtime() - failedAt <= RetryFailedMs) return
+            releaseEngine()
         }
+        if (engine != null || preparing) return
         preparing = true
         _status.value = Status.PREPARING
         engine = try {

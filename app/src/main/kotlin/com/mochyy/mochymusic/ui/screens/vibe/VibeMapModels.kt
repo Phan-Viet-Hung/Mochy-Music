@@ -207,7 +207,7 @@ fun buildVibeCity(stars: List<VibeStar>): VibeCity {
             cars = List(3) { index ->
                 VibeCar(
                     phase = random.nextFloat(),
-                    speed = 0.020f + random.nextFloat() * 0.022f,
+                    speed = 0.14f + random.nextFloat() * 0.14f,
                     radius = 0.285f + random.nextFloat() * 0.045f,
                     color = if (index == 1) Color.White else mood.accent(),
                     size = 0.006f + random.nextFloat() * 0.003f,
@@ -219,7 +219,7 @@ fun buildVibeCity(stars: List<VibeStar>): VibeCity {
     return VibeCity(buildings, districts)
 }
 
-/** Pairs of nearby stars that share a mood, drawn as faint constellation lines. */
+/** Neon sky bridges between neighbouring towers of the same district. */
 fun buildVibeEdges(stars: List<VibeStar>, limit: Int = 220): List<Pair<VibeStar, VibeStar>> {
     if (stars.size < 2) return emptyList()
     // the web is decoration: a large library only needs its nearest few hundred stars linked
