@@ -22,6 +22,12 @@
     <string name="vibemap_bpm">%1$d BPM</string>
     <string name="vibemap_scan_hint">Each song only needs a few seconds</string>
     <string name="vibemap_done">Scan complete</string>
+    <string name="vibemap_rotate_hint">Drag to move · pinch to zoom · twist or drag with two fingers to rotate 3D · double-tap to recenter</string>
+    <string name="vibemap_axes_legend">X energy · Y brightness · Z depth</string>
+    <string name="vibemap_zoom_lyrics_hint">Zoom deeper to see the lyrics</string>
+    <string name="vibemap_lyrics_loading">Loading lyrics…</string>
+    <string name="vibemap_lyrics_missing">No lyrics for this song yet</string>
+    <string name="vibemap_now_playing">NOW PLAYING</string>
     <string name="vibemap_entry_title">Vibe map</string>
     <string name="vibemap_entry_body">Your library as a night sky</string>
     <string name="myradio_entry_title">Your own station</string>

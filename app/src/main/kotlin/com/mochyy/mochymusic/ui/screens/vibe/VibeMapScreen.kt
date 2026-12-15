@@ -90,6 +90,10 @@ fun VibeMapScreen(navController: NavController) {
     val progress by produceState<VibeScanProgress?>(initialValue = null, connection) {
         connection?.vibeScan?.collect { value = it }
     }
+    val currentSong by produceState<Song?>(initialValue = null, connection) {
+        connection?.currentSong?.collect { value = it }
+    }
+    val playingSongId = currentSong?.id
     val scanning = progress?.active == true
     var selectedMood by remember { mutableStateOf<VibeMood?>(null) }
     var selectedSongId by remember { mutableStateOf<String?>(null) }
@@ -242,12 +246,15 @@ fun VibeMapScreen(navController: NavController) {
                 counts = counts,
                 onSelect = { mood ->
                     selectedSongId = null
-                    if (mood == null) {
-                        selectedMood = null
-                        camera.reset(scope)
-                    } else {
-                        selectedMood = mood
-                        camera.flyToMood(scope, mood)
+                    when {
+                        mood == null || mood == selectedMood -> {
+                            selectedMood = null
+                            camera.reset(scope)
+                        }
+                        else -> {
+                            selectedMood = mood
+                            camera.flyToMood(scope, mood)
+                        }
                     }
                 },
                 modifier = Modifier.padding(top = 8.dp),
@@ -268,10 +275,33 @@ fun VibeMapScreen(navController: NavController) {
                     stars = stars,
                     selectedMood = selectedMood,
                     selectedSongId = selectedSongId,
+                    playingSongId = playingSongId,
                     camera = camera,
                     onSelect = { star ->
                         selectedSongId = star?.song?.id
                     },
+                    onSelectMood = { mood ->
+                        selectedSongId = null
+                        if (selectedMood == mood) {
+                            selectedMood = null
+                            camera.reset(scope)
+                        } else {
+                            selectedMood = mood
+                            camera.flyToMood(scope, mood)
+                        }
+                    },
+                    onReset = {
+                        selectedSongId = null
+                        selectedMood = null
+                        camera.reset(scope)
+                    },
+                )
+
+                VibeZoomOverlay(
+                    stars = stars,
+                    selectedSongId = selectedSongId,
+                    camera = camera,
+                    modifier = Modifier.align(Alignment.TopCenter),
                 )
 
                 if (stars.isEmpty() && cacheLoaded) {

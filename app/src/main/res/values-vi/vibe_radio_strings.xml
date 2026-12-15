@@ -22,6 +22,12 @@
     <string name="vibemap_bpm">%1$d BPM</string>
     <string name="vibemap_scan_hint">Mỗi bài chỉ cần nghe thử vài giây</string>
     <string name="vibemap_done">Đã quét xong</string>
+    <string name="vibemap_rotate_hint">Kéo để di chuyển · chụm để zoom · xoay 2 ngón để xoay 3D · chạm đúp về giữa</string>
+    <string name="vibemap_axes_legend">X năng lượng · Y độ sáng · Z chiều sâu</string>
+    <string name="vibemap_zoom_lyrics_hint">Zoom sâu hơn để xem lời bài hát</string>
+    <string name="vibemap_lyrics_loading">Đang tải lời bài hát…</string>
+    <string name="vibemap_lyrics_missing">Bài này chưa có lời</string>
+    <string name="vibemap_now_playing">ĐANG PHÁT</string>
     <string name="vibemap_entry_title">Bản đồ Vibe</string>
     <string name="vibemap_entry_body">Thư viện của bạn, như một bầu trời đêm</string>
     <string name="myradio_entry_title">Đài của riêng bạn</string>

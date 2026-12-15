@@ -38,6 +38,8 @@ class VibeStar(
     val point: VibePoint,
     val x: Float,
     val y: Float,
+    /** Height above the energy-brightness plane, from danceability and bass weight. */
+    val z: Float,
     val mood: VibeMood,
     val color: Color,
     /** dot radius in dp before density */
@@ -68,11 +70,13 @@ fun normalizeVibeStars(songs: List<Song>, vibes: Map<String, VibePoint>): List<V
         val y = ((ny * 2f - 1f) * 0.92f + jitterY).coerceIn(-1f, 1f)
         val familiarity = (ln(1.0 + song.song.totalPlayTime) / playScale).toFloat().coerceIn(0f, 1f)
         val radius = 2.1f + familiarity * 2.5f + if (song.song.liked) 0.7f else 0f
+        val z = ((point.danceability + point.bassWeight) * 0.5f - 0.5f) * 1.15f
         VibeStar(
             song = song,
             point = point,
             x = x,
             y = y,
+            z = z,
             mood = moodOf(x, y),
             color = vibeColor(nx, ny, point.minor),
             radius = radius,
