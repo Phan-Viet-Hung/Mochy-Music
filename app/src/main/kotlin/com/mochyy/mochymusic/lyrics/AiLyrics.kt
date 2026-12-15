@@ -211,18 +211,26 @@ object AiLyrics {
         }
 
         val heard = ArrayList<HeardWord>()
+        var failed = 0
         try {
-            chunks.forEachIndexed { index, chunk ->
+            for ((index, chunk) in chunks.withIndex()) {
                 _listenProgress.value = 0.35f + 0.65f * index / chunks.size
-                val bytes = runCatching { chunk.file.readBytes() }.getOrNull() ?: return@forEachIndexed
-                val result = SpeechToText.transcribe(
+                val bytes = runCatching { chunk.file.readBytes() }.getOrNull()
+                val result = if (bytes == null) null else SpeechToText.transcribe(
                     audio = bytes,
                     format = "wav",
                     endpoint = endpoint,
                     apiKey = apiKey,
                     model = model,
                     prompt = prompt,
-                ) ?: return@forEachIndexed
+                )
+                if (result == null) {
+                    // a provider that cannot hear at all would fail every slice, so two in a row end the listening and
+                    // the captions take over; one failure on its own is just a retry with the next slice
+                    if (++failed >= 2) break
+                    continue
+                }
+                failed = 0
                 chunk.file.delete()
                 // word times are the good answer; sentence times or one plain transcript are spread over their span
                 val pieces = when {
