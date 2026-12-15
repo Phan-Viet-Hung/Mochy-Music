@@ -185,7 +185,7 @@ class VibeCity(
 fun buildVibeCity(stars: List<VibeStar>): VibeCity {
     val buildings = ArrayList<VibeBuilding>(stars.size)
     for (star in stars) {
-        val width = 0.0075f + ((star.radius - 2.1f) / 3.2f).coerceIn(0f, 1f) * 0.007f
+        val width = 0.009f + ((star.radius - 2.1f) / 3.2f).coerceIn(0f, 1f) * 0.009f
         buildings += VibeBuilding(
             star = star,
             baseX = star.x,
