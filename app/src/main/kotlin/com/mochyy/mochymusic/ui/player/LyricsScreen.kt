@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -239,6 +240,8 @@ fun LyricsScreen(
     val aiEmpty by viewModel.aiEmpty.collectAsState()
     // how much of the recording the listening model has heard, so a long song does not look stuck
     val listenProgress by com.mochyy.mochymusic.lyrics.AiLyrics.listenProgress.collectAsState()
+    // why the last listen produced nothing, so "AI is not hearing the song" is visible instead of silent
+    val aiFailure by com.mochyy.mochymusic.lyrics.AiLyrics.failure.collectAsState()
     val density = LocalDensity.current
 
     val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
@@ -900,6 +903,21 @@ fun LyricsScreen(
                 }
             }
 
+            // always in the corner, even when the lyrics already look right: one tap asks the listener for a fresh copy
+            AiListenChip(
+                songId = mediaMetadata?.id,
+                working = aiWorking || listenProgress != null,
+                progress = listenProgress,
+                failure = aiFailure,
+                onClick = {
+                    com.mochyy.mochymusic.lyrics.AiLyrics.clearFailure()
+                    mediaMetadata?.let(viewModel::writeAiLyrics)
+                },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 6.dp, end = 12.dp),
+            )
+
             // repeat and like now sit under the playback timestamps in the bottom sheet player, next to the song info row's own pair
         }
 
@@ -908,6 +926,82 @@ fun LyricsScreen(
     // holding a line opens the song share on its line picker, the same share the menus open
     shareSession?.let { pick ->
         mediaMetadata?.let { song -> LyricsSongShare(song, pick, lines, onDismiss = { shareSession = null }) }
+    }
+}
+
+/**
+ * The corner button that asks the listener for a fresh copy of the lyrics.
+ *
+ * It stays on screen for every song, so the recording can be read again even when the lyrics in hand look fine, and
+ * it turns into the reason nothing was heard instead of leaving the failure silent.
+ */
+@Composable
+private fun AiListenChip(
+    songId: String?,
+    working: Boolean,
+    progress: Float?,
+    failure: com.mochyy.mochymusic.lyrics.AiLyrics.Failure?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shown = failure?.takeIf { songId != null && it.songId == songId }
+    val label = when {
+        working -> progress?.takeIf { it > 0.01f }?.let {
+            stringResource(R.string.lyrics_ai_chip_working, (it * 100).toInt().coerceIn(1, 100))
+        } ?: stringResource(R.string.lyrics_ai_chip_working_plain)
+        shown != null -> stringResource(R.string.lyrics_ai_chip_failed)
+        else -> stringResource(R.string.lyrics_ai_chip)
+    }
+    val reason = shown?.let { fail ->
+        when (fail.reason) {
+            com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.NoKey ->
+                stringResource(R.string.lyrics_ai_fail_no_key, fail.detail.orEmpty())
+            com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.UnsupportedProvider ->
+                stringResource(R.string.lyrics_ai_fail_provider, fail.detail.orEmpty())
+            com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.NoAudio ->
+                stringResource(R.string.lyrics_ai_fail_no_audio)
+            com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.NothingHeard ->
+                stringResource(R.string.lyrics_ai_fail_nothing)
+            com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.ProviderError ->
+                stringResource(R.string.lyrics_ai_fail_server, fail.detail.orEmpty())
+            com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.Offline ->
+                stringResource(R.string.lyrics_ai_fail_offline)
+        }
+    }
+    Column(horizontalAlignment = Alignment.End, modifier = modifier) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(Color.Black.copy(alpha = 0.46f))
+                .clickable(onClick = onClick)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.sparks),
+                contentDescription = null,
+                tint = if (shown != null) Color(0xFFFFC46B) else Color.White.copy(alpha = 0.86f),
+                modifier = Modifier.size(13.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = label,
+                color = Color.White.copy(alpha = 0.9f),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        if (reason != null) {
+            Spacer(Modifier.height(5.dp))
+            Text(
+                text = reason,
+                color = Color.White.copy(alpha = 0.62f),
+                fontSize = 10.sp,
+                lineHeight = 13.sp,
+                textAlign = TextAlign.End,
+                modifier = Modifier.widthIn(max = 230.dp),
+            )
+        }
     }
 }
 

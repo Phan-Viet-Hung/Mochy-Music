@@ -34,6 +34,9 @@ object SpeechToText {
         val segments: List<Word>,
     )
 
+    /** A heard slice, or the reason the provider would not hear it, so the page can say what went wrong. */
+    class Outcome(val result: Result?, val error: String?)
+
     private val client by lazy {
         OkHttpClient.Builder()
             .dispatcher(com.mochyy.mochymusic.utils.AppProxy.dispatcher)
@@ -45,6 +48,11 @@ object SpeechToText {
     }
     private val JSON = "application/json; charset=utf-8".toMediaType()
 
+    /** The providers that can actually hear a recording, in the order the settings row shows them. */
+    val listeningProviders = listOf("OpenRouter", "OpenAI", "Gemini", "Groq", "Mistral", "Custom")
+
+    fun canListen(provider: String): Boolean = provider in listeningProviders
+
     /**
      * The speech-to-text model a provider serves by default.
      *
@@ -55,7 +63,22 @@ object SpeechToText {
         "OpenRouter" -> "openai/whisper-large-v3"
         "Groq" -> "whisper-large-v3"
         "Mistral" -> "voxtral-mini-latest"
+        // gemini has no /audio/transcriptions endpoint; it hears through generateContent with the audio inline
+        "Gemini" -> "gemini-2.5-flash"
         else -> "whisper-1"
+    }
+
+    /**
+     * The model to ask for: the typed one when it fits the provider, its own default otherwise.
+     *
+     * A leftover whisper name under Gemini would 404, which is exactly the "I pasted my key and nothing happened"
+     * case, so it is replaced instead of sent.
+     */
+    fun modelFor(provider: String, typed: String): String {
+        val chosen = typed.trim()
+        if (chosen.isBlank()) return defaultModel(provider)
+        if (provider == "Gemini" && !chosen.contains("gemini", ignoreCase = true)) return defaultModel(provider)
+        return chosen.removePrefix("models/")
     }
 
     /** The transcription address for a chat endpoint: the AI provider's own base, with its own last part swapped. */
@@ -85,12 +108,27 @@ object SpeechToText {
         model: String,
         prompt: String? = null,
         language: String? = null,
-    ): Result? = withContext(Dispatchers.IO) {
-        val url = endpoint.toHttpUrlOrNull() ?: return@withContext null
-        if (!TranslationProviders.allowsUrl(url)) return@withContext null
-        if (audio.isEmpty() || model.isBlank()) return@withContext null
+    ): Result? = transcribeOutcome(audio, format, endpoint, apiKey, model, prompt, language).result
+
+    /** The same call, keeping the provider's own error so the lyrics page can show why nothing was heard. */
+    suspend fun transcribeOutcome(
+        audio: ByteArray,
+        format: String,
+        endpoint: String,
+        apiKey: String,
+        model: String,
+        prompt: String? = null,
+        language: String? = null,
+    ): Outcome = withContext(Dispatchers.IO) {
+        val url = endpoint.toHttpUrlOrNull() ?: return@withContext Outcome(null, "bad address")
+        if (!TranslationProviders.allowsUrl(url)) return@withContext Outcome(null, "blocked address")
+        if (audio.isEmpty() || model.isBlank()) return@withContext Outcome(null, "empty request")
 
         val encoded = Base64.encodeToString(audio, Base64.NO_WRAP)
+        if (url.host.endsWith(GeminiHost)) {
+            return@withContext gemini(encoded, apiKey, model, endpoint, prompt)
+        }
+
         // OpenRouter reads the base64 json shape, the OpenAI compatible providers read a form upload; the shape the
         // address is known for goes first and the other one after it, then without word times in case that is what
         // the model objects to
@@ -101,11 +139,17 @@ object SpeechToText {
             multipart(audio, format, model, prompt, language, words)
         }
         val attempts = if (url.host.endsWith(OpenRouterHost)) jsonAttempts + formAttempts else formAttempts + jsonAttempts
+        var error: String? = null
         for (requestBody in attempts) {
-            val answer = post(url.toString(), apiKey, requestBody) ?: continue
-            parse(answer)?.let { return@withContext it }
+            val reply = post(url.toString(), apiKey, requestBody, bearer = true)
+            if (reply.body == null) {
+                error = reply.error ?: error
+                continue
+            }
+            parse(reply.body)?.let { return@withContext Outcome(it, null) }
+            error = "unreadable answer"
         }
-        null
+        Outcome(null, error ?: "no answer")
     }
 
     private fun body(
@@ -149,22 +193,159 @@ object SpeechToText {
         return builder.build()
     }
 
-    private fun post(url: String, apiKey: String, body: RequestBody): String? = runCatching {
+    // Gemini's OpenAI compatible layer has no transcription route, so the audio goes to generateContent inline and the
+    // model is asked for the same verbose json shape the whisper endpoints return
+    private suspend fun gemini(
+        encoded: String,
+        apiKey: String,
+        model: String,
+        chatUrl: String,
+        prompt: String?,
+    ): Outcome {
+        val base = geminiBase(chatUrl) ?: return Outcome(null, "bad address")
+        val name = model.removePrefix("models/")
+        val url = "$base/models/$name:generateContent"
+        val instruction = buildString {
+            appendLine("You transcribe sung audio into timed lyrics.")
+            appendLine("Answer with JSON only, no markdown, in this exact shape:")
+            appendLine("""{"language":"<code>","text":"<full transcript>","words":[{"text":"<word>","start":<seconds>,"end":<seconds>}]}""")
+            appendLine("Rules:")
+            appendLine("- Transcribe only the words that are actually sung, in their original language and order.")
+            appendLine("- Never translate, summarise, rewrite, or add commentary.")
+            appendLine("- Ignore music, applause, noise, and speech that is not sung.")
+            appendLine("- start and end are seconds from the beginning of this audio clip.")
+            appendLine("- Keep one word per entry, punctuation may stay attached.")
+            appendLine("- If you cannot time each word, return segments instead: {\"segments\":[{\"text\":\"<line>\",\"start\":0.0,\"end\":0.0}]}")
+            if (!prompt.isNullOrBlank()) append("Title and artist hint: ").append(prompt.take(220))
+        }
+
+        // the structured flag is dropped on the retry: a model that rejects responseMimeType still hears the audio
+        var error: String? = null
+        for (structured in listOf(true, false)) {
+            val reply = post(url, apiKey, geminiBody(encoded, instruction, structured), bearer = false)
+            if (reply.body == null) {
+                error = reply.error ?: error
+                continue
+            }
+            val answer = geminiAnswer(reply.body)
+            if (answer.second != null) {
+                error = answer.second
+                continue
+            }
+            answer.first?.let { parseGemini(it) }?.let { return Outcome(it, null) }
+            error = "unreadable answer"
+        }
+        return Outcome(null, error ?: "no answer")
+    }
+
+    private fun geminiBase(chatUrl: String): String? {
+        val trimmed = chatUrl.trim().trimEnd('/')
+        if (trimmed.isBlank()) return null
+        val cut = trimmed.substringBefore("/openai/", trimmed)
+        val base = cut.removeSuffix("/chat/completions").trimEnd('/')
+        return base.takeIf { it.startsWith("http") }
+    }
+
+    private fun geminiBody(encoded: String, instruction: String, structured: Boolean): RequestBody {
+        val parts = JSONArray()
+            .put(JSONObject().put("text", instruction))
+            .put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject().put("mime_type", "audio/wav").put("data", encoded),
+                )
+            )
+        val body = JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("temperature", 0)
+                    put("maxOutputTokens", 8192)
+                    if (structured) put("responseMimeType", "application/json")
+                }
+            )
+        return body.toString().toRequestBody(JSON)
+    }
+
+    /** The text Gemini wrote, or the reason it refused. */
+    private fun geminiAnswer(raw: String): Pair<String?, String?> {
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null to "unreadable answer"
+        json.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }?.let {
+            return null to it.take(160)
+        }
+        json.optJSONObject("promptFeedback")?.optString("blockReason")?.takeIf { it.isNotBlank() }?.let {
+            return null to "blocked: $it"
+        }
+        val parts = json.optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+            ?: return null to "no answer"
+        val text = buildString {
+            for (index in 0 until parts.length()) {
+                append(parts.optJSONObject(index)?.optString("text").orEmpty())
+            }
+        }.trim()
+        return text.ifBlank { null } to null
+    }
+
+    private fun parseGemini(raw: String): Result? {
+        val text = raw.trim()
+        val json = extractJson(text)
+        if (json != null) {
+            parse(json)?.let { return it }
+            // a bare array of words is still usable
+            if (json.trimStart().startsWith("[")) {
+                parse(JSONObject().put("words", JSONArray(json)).toString())?.let { return it }
+            }
+        }
+        if (text.length < 2 || text.startsWith("{") || text.startsWith("[")) return null
+        // a refusal is not a lyric
+        if (text.length < 200 && text.contains("cannot", ignoreCase = true)) return null
+        return Result(null, listOf(Word(text, 0L, 0L)), emptyList())
+    }
+
+    private fun extractJson(raw: String): String? {
+        val withoutFence = raw
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val start = withoutFence.indexOf('{')
+        val end = withoutFence.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return withoutFence.substring(start, end + 1)
+    }
+
+    private class Reply(val body: String?, val error: String?)
+
+    private fun post(url: String, apiKey: String, body: RequestBody, bearer: Boolean): Reply = runCatching {
         val request = Request.Builder()
             .url(url)
-            .header("Authorization", "Bearer $apiKey")
+            .apply {
+                if (bearer) header("Authorization", "Bearer $apiKey") else header("x-goog-api-key", apiKey)
+            }
             .post(body)
             .build()
         client.newCall(request).execute().use { response ->
             val text = response.body.string()
             if (!response.isSuccessful) {
                 Log.w("SpeechToText", "Transcription failed: ${response.code} ${text.take(300)}")
-                null
+                val reason = runCatching { JSONObject(text) }
+                    .getOrNull()
+                    ?.optJSONObject("error")
+                    ?.optString("message")
+                    ?.takeIf { it.isNotBlank() }
+                Reply(null, reason?.take(120) ?: "HTTP ${response.code}")
             } else {
-                text
+                Reply(text, null)
             }
         }
-    }.onFailure { Log.w("SpeechToText", "Transcription failed", it) }.getOrNull()
+    }.getOrElse {
+        Log.w("SpeechToText", "Transcription failed", it)
+        Reply(null, it.message?.take(120) ?: "network error")
+    }
 
     private fun parse(raw: String): Result? {
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
@@ -190,14 +371,34 @@ object SpeechToText {
         val list = ArrayList<Word>(array.length())
         for (index in 0 until array.length()) {
             val item = array.optJSONObject(index) ?: continue
-            val text = item.optString(key).ifBlank { item.optString("text") }.trim()
+            val text = item.optString(key)
+                .ifBlank { item.optString("text") }
+                .ifBlank { item.optString("word") }
+                .ifBlank { item.optString("w") }
+                .trim()
             if (text.isBlank()) continue
-            val start = (item.optDouble("start", 0.0) * 1_000).toLong().coerceAtLeast(0L)
-            val end = (item.optDouble("end", 0.0) * 1_000).toLong().coerceAtLeast(start)
+            val start = (seconds(item, "start") * 1_000).toLong().coerceAtLeast(0L)
+            val end = (seconds(item, "end") * 1_000).toLong().coerceAtLeast(start)
             list += Word(text, start, end)
         }
         return list
     }
 
+    // gemini sometimes writes times as "mm:ss.xx" instead of a number
+    private fun seconds(item: JSONObject, key: String): Double {
+        val raw = item.opt(key) ?: return 0.0
+        if (raw is Number) return raw.toDouble()
+        val text = raw.toString().trim()
+        text.toDoubleOrNull()?.let { return it }
+        val parts = text.split(':')
+        if (parts.size == 2) {
+            val minutes = parts[0].toDoubleOrNull() ?: return 0.0
+            val seconds = parts[1].replace(',', '.').toDoubleOrNull() ?: return 0.0
+            return minutes * 60 + seconds
+        }
+        return 0.0
+    }
+
     private const val OpenRouterHost = "openrouter.ai"
+    private const val GeminiHost = "generativelanguage.googleapis.com"
 }

@@ -1,10 +1,17 @@
 package com.mochyy.mochymusic.ui.screens.settings
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material3.OutlinedTextField
@@ -17,6 +24,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.platform.LocalContext
@@ -125,7 +133,7 @@ private fun lyricsItems(): List<SettingsItem> {
     val (syncLyricsToVideo, onSyncLyricsToVideoChange) = rememberPreference(SyncLyricsToVideoKey, defaultValue = true)
     val (aiLyrics, onAiLyricsChange) = rememberPreference(AiLyricsKey, defaultValue = true)
     val (sttModel, onSttModelChange) = rememberPreference(AiSttModelKey, defaultValue = "")
-    val (aiProvider, _) = rememberPreference(AiProviderKey, defaultValue = "OpenRouter")
+    val (aiProvider, onAiProviderChange) = rememberPreference(AiProviderKey, defaultValue = "OpenRouter")
     val (aiKey, onAiKeyChange) = rememberPreference(com.mochyy.mochymusic.constants.OpenRouterApiKey, defaultValue = "")
     val (romanizeAsMain, onRomanizeAsMainChange) = rememberPreference(LyricsRomanizeAsMainKey, defaultValue = false)
     val (highBloom, onHighBloomChange) = rememberPreference(LyricsHighBloomKey, defaultValue = true)
@@ -177,6 +185,37 @@ private fun lyricsItems(): List<SettingsItem> {
                         lineHeight = 17.sp,
                     )
                     Spacer(Modifier.height(12.dp))
+                    // the provider is what tells the app whose key this is and where to send it; picking it here writes
+                    // the same setting translation uses, so the two never disagree about the key
+                    Text(
+                        text = stringResource(R.string.settings_ai_voice_provider),
+                        color = Color.White.copy(alpha = 0.8f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        com.mochyy.mochymusic.api.SpeechToText.listeningProviders
+                            .map { com.mochyy.mochymusic.api.TranslationProviders.of(it) }
+                            .forEach { provider ->
+                                val selected = provider.id == aiProvider
+                                Text(
+                                    text = provider.label,
+                                    color = if (selected) Color.Black else Color.White.copy(alpha = 0.82f),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (selected) Color.White else Color.White.copy(alpha = 0.13f))
+                                        .clickable { onAiProviderChange(provider.id) }
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                )
+                            }
+                    }
+                    Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = aiKey,
                         onValueChange = { onAiKeyChange(it.trim()) },
@@ -184,6 +223,24 @@ private fun lyricsItems(): List<SettingsItem> {
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    // a key pasted from another provider is the most common mix-up, the prefix gives it away
+                    val keyHint = when {
+                        aiKey.startsWith("AIza") && aiProvider != "Gemini" ->
+                            stringResource(R.string.settings_ai_voice_key_google)
+                        aiKey.startsWith("sk-or-") && aiProvider != "OpenRouter" ->
+                            stringResource(R.string.settings_ai_voice_key_openrouter)
+                        aiKey.startsWith("gsk_") && aiProvider != "Groq" ->
+                            stringResource(R.string.settings_ai_voice_key_groq)
+                        else -> null
+                    }
+                    if (keyHint != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = keyHint,
+                            color = Color(0xFFFFC46B),
+                            fontSize = 11.sp,
+                        )
+                    }
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = sttModel,
@@ -192,6 +249,22 @@ private fun lyricsItems(): List<SettingsItem> {
                         placeholder = { Text(com.mochyy.mochymusic.api.SpeechToText.defaultModel(aiProvider)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(
+                            R.string.settings_ai_voice_using,
+                            com.mochyy.mochymusic.api.TranslationProviders.of(aiProvider).label,
+                            com.mochyy.mochymusic.api.SpeechToText.modelFor(aiProvider, sttModel),
+                        ),
+                        color = Color.White.copy(alpha = 0.55f),
+                        fontSize = 11.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = stringResource(R.string.settings_ai_voice_saved),
+                        color = Color.White.copy(alpha = 0.55f),
+                        fontSize = 11.sp,
                     )
                 }
             },
