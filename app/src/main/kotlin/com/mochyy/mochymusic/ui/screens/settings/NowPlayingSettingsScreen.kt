@@ -1,5 +1,6 @@
 package com.mochyy.mochymusic.ui.screens.settings
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -8,7 +9,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -127,7 +127,6 @@ private fun lyricsItems(): List<SettingsItem> {
     val (sttModel, onSttModelChange) = rememberPreference(AiSttModelKey, defaultValue = "")
     val (aiProvider, _) = rememberPreference(AiProviderKey, defaultValue = "OpenRouter")
     val (aiKey, onAiKeyChange) = rememberPreference(com.mochyy.mochymusic.constants.OpenRouterApiKey, defaultValue = "")
-    var showVoice by remember { mutableStateOf(false) }
     val (romanizeAsMain, onRomanizeAsMainChange) = rememberPreference(LyricsRomanizeAsMainKey, defaultValue = false)
     val (highBloom, onHighBloomChange) = rememberPreference(LyricsHighBloomKey, defaultValue = true)
     val (softLight, onSoftLightChange) = rememberPreference(LyricsSoftLightKey, defaultValue = true)
@@ -160,15 +159,42 @@ private fun lyricsItems(): List<SettingsItem> {
             onCheckedChange = onAiLyricsChange,
             description = stringResource(R.string.settings_ai_lyrics_desc),
         ),
+        // the key and the model are in the row itself instead of behind a tap: there is nothing to miss, and on a
+        // phone where the dialog never came up the fields are still reachable
         SettingsItem(
             title = { Text(stringResource(R.string.settings_ai_voice)) },
             highlightKey = "AI listening voice",
             searchText = stringResource(R.string.settings_ai_voice),
             icon = painterResource(R.drawable.sparks),
             iconShape = CircleShape,
-            isVisible = aiLyrics,
             isSubOption = true,
-            onClick = { showVoice = true },
+            description = {
+                Column(modifier = Modifier.padding(top = 8.dp)) {
+                    Text(
+                        text = stringResource(R.string.settings_ai_voice_desc),
+                        color = Color.White.copy(alpha = 0.66f),
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = aiKey,
+                        onValueChange = { onAiKeyChange(it.trim()) },
+                        label = { Text(stringResource(R.string.settings_ai_voice_key)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = sttModel,
+                        onValueChange = { onSttModelChange(it.trim()) },
+                        label = { Text(stringResource(R.string.settings_ai_voice_model)) },
+                        placeholder = { Text(com.mochyy.mochymusic.api.SpeechToText.defaultModel(aiProvider)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
         ),
         switchItem(
             key = "Romanisation as the main line",
@@ -237,41 +263,6 @@ private fun lyricsItems(): List<SettingsItem> {
             isSubOption = true,
         ),
     )
-    if (showVoice) {
-        com.mochyy.mochymusic.ui.component.DefaultDialog(
-            onDismiss = { showVoice = false },
-            title = { Text(stringResource(R.string.settings_ai_voice)) },
-            buttons = {
-                TextButton(onClick = { showVoice = false }) {
-                    Text(stringResource(android.R.string.ok))
-                }
-            },
-        ) {
-            Text(
-                text = stringResource(R.string.settings_ai_voice_desc),
-                color = Color.White.copy(alpha = 0.66f),
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
-            )
-            Spacer(Modifier.height(14.dp))
-            OutlinedTextField(
-                value = aiKey,
-                onValueChange = { onAiKeyChange(it.trim()) },
-                label = { Text(stringResource(R.string.settings_ai_voice_key)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(10.dp))
-            OutlinedTextField(
-                value = sttModel,
-                onValueChange = { onSttModelChange(it.trim()) },
-                label = { Text(stringResource(R.string.settings_ai_voice_model)) },
-                placeholder = { Text(com.mochyy.mochymusic.api.SpeechToText.defaultModel(aiProvider)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
 }
 
 @Composable
