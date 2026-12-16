@@ -945,25 +945,26 @@ private fun AiListenChip(
     modifier: Modifier = Modifier,
 ) {
     val shown = failure?.takeIf { songId != null && it.songId == songId }
+    val percent = progress?.takeIf { it > 0.01f }?.let { (it * 100).toInt().coerceIn(1, 100) }
     val label = when {
-        working -> progress?.takeIf { it > 0.01f }?.let {
-            stringResource(R.string.lyrics_ai_chip_working, (it * 100).toInt().coerceIn(1, 100))
-        } ?: stringResource(R.string.lyrics_ai_chip_working_plain)
+        working && percent != null -> stringResource(R.string.lyrics_ai_chip_working, percent)
+        working -> stringResource(R.string.lyrics_ai_chip_working_plain)
         shown != null -> stringResource(R.string.lyrics_ai_chip_failed)
         else -> stringResource(R.string.lyrics_ai_chip)
     }
-    val reason = shown?.let { fail ->
-        when (fail.reason) {
+    var reason: String? = null
+    if (shown != null) {
+        reason = when (shown.reason) {
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.NoKey ->
-                stringResource(R.string.lyrics_ai_fail_no_key, fail.detail.orEmpty())
+                stringResource(R.string.lyrics_ai_fail_no_key, shown.detail.orEmpty())
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.UnsupportedProvider ->
-                stringResource(R.string.lyrics_ai_fail_provider, fail.detail.orEmpty())
+                stringResource(R.string.lyrics_ai_fail_provider, shown.detail.orEmpty())
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.NoAudio ->
                 stringResource(R.string.lyrics_ai_fail_no_audio)
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.NothingHeard ->
                 stringResource(R.string.lyrics_ai_fail_nothing)
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.ProviderError ->
-                stringResource(R.string.lyrics_ai_fail_server, fail.detail.orEmpty())
+                stringResource(R.string.lyrics_ai_fail_server, shown.detail.orEmpty())
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.Offline ->
                 stringResource(R.string.lyrics_ai_fail_offline)
         }
