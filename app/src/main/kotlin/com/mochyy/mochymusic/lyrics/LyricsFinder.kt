@@ -245,6 +245,7 @@ internal object LyricsFinder {
                 Character.UnicodeScript.THAI -> thai++
                 Character.UnicodeScript.ARABIC -> arabic++
                 Character.UnicodeScript.LATIN -> latin++
+                else -> {}
             }
         }
         val best = listOf(
