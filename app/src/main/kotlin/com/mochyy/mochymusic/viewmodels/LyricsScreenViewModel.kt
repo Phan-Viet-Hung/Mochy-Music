@@ -52,8 +52,10 @@ constructor(
         val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val self = coroutineContext[Job]
             try {
-                // the copy Mochy already has is checked as a title lookup hint before the online lyric search
-                val existing = database.lyrics(mediaMetadata.id).first()?.lyrics
+                // a copy from a real lyrics source is checked as a title lookup hint before the online search; an
+                // older AI-written copy is not treated as official words
+                val existingRow = database.lyrics(mediaMetadata.id).first()
+                val existing = existingRow?.lyrics?.takeIf { existingRow.provider != AiLyrics.ProviderName }
                 val written = AiLyrics.generate(context, mediaMetadata, existingLyrics = existing, force = true)
                 if (written != null && written.lyrics.isNotBlank() && written.lyrics != LyricsEntity.LYRICS_NOT_FOUND) {
                     database.query {
