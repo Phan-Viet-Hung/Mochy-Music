@@ -144,8 +144,9 @@ object AiLyricsAudio {
     }
 
     /** Longest stretch sent for one song; past this the lyrics are still written for what was heard. */
-    private const val MaxSongUs = 10 * 60 * 1_000_000L
+    private const val MaxSongUs = 30 * 60 * 1_000_000L
     private const val Rate = 16_000
-    private const val ChunkMs = 40_000
+    // a minute at a time keeps each request small and each temporary slice short lived
+    private const val ChunkMs = 60_000
     private const val OverlapMs = 2_000
 }

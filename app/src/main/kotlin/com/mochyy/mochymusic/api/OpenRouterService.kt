@@ -261,6 +261,8 @@ Output MUST be a JSON array with EXACTLY $lineCount strings."""
         model: String,
         maxTokens: Int = 4_096,
         temperature: Double = 0.2,
+        /** OpenRouter's web plugin: the model may look the answer up online before replying. Ignored elsewhere. */
+        webSearch: Boolean = false,
     ): Result<String> = withContext(Dispatchers.IO) {
         val resolvedUrl = baseUrl.trim().ifBlank { "https://openrouter.ai/api/v1/chat/completions" }.toHttpUrlOrNull()
         if (resolvedUrl == null || !TranslationProviders.allowsUrl(resolvedUrl)) {
@@ -281,6 +283,9 @@ Output MUST be a JSON array with EXACTLY $lineCount strings."""
             put("messages", messages)
             put("temperature", temperature)
             put("max_tokens", maxTokens)
+            if (webSearch) {
+                put("plugins", JSONArray().put(JSONObject().apply { put("id", "web") }))
+            }
         }
         var attempt = 0
         while (attempt < 3) {

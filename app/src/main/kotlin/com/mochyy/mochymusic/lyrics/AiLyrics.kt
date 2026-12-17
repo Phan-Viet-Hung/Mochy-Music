@@ -74,9 +74,10 @@ object AiLyrics {
     /**
      * Writes lyrics for [mediaMetadata] the way they are really sung.
      *
-     * It listens to the recording itself first: a speech-to-text model writes the words with their own start and end
-     * times, so the lyrics page can sweep each word as it is heard. When no listening model is set up, or nothing
-     * singable came through, the video's own captions are used instead.
+     * It listens to the recording itself: a speech-to-text model hears the sung words with their own start and end
+     * times, the lyrics a provider already found supply the official words wherever they match line by line, and the
+     * chat model repairs the remaining misheard lines (remixes and mashups included), all timed by what was heard.
+     * When no listening model is set up, or nothing singable came through, the video's own captions are used instead.
      *
      * [existingLyrics] is the best lyrics a provider already found. They are kept unless they are missing, untimed,
      * or clearly disagree with what was heard. [force] skips that judgement and the short miss cache, for the listener
@@ -247,6 +248,7 @@ object AiLyrics {
             AiLyricsAudio.chunks(mediaMetadata, dir) { heard -> _listenProgress.value = heard * 0.35f }
         }.getOrNull().orEmpty()
         if (chunks.isEmpty()) {
+            runCatching { dir.deleteRecursively() }
             _listenProgress.value = null
             fail(mediaMetadata.id, Failure.Reason.NoAudio)
             return Listening.Unavailable
@@ -338,10 +340,116 @@ object AiLyrics {
             }
         }
 
-        val lrc = toRichLrc(ordered)
+        // the lyrics a provider already found are usually the right words even when the singing is hard to hear; the
+        // recording is then only the clock, line by line, so a mashup keeps repaired heard words for the parts no
+        // reference covers
+        val reference = existing
+            ?.let { runCatching { LyricsUtils.parseLyrics(it) }.getOrNull() }
+            ?.filter { !it.isBackground && it.text.isNotBlank() }
+            ?.takeIf { it.size >= MinLines }
+        val lines = groupLines(ordered)
+        val heardTexts = lines.map { line -> line.joinToString(" ") { it.text } }
+        // a remix, a mashup, or a song no source had: the chat model uses the official words it knows to repair what
+        // was misheard, drops what is not sung, and sends each section back to its own song before it is timed
+        val repaired = repairWithAi(context, preferences, mediaMetadata, heardTexts, allowSearch = reference == null)
+        val texts = mergeReference(reference, repaired ?: heardTexts) ?: repaired ?: heardTexts
+        val lrc = texts.mapIndexedNotNull { index, text ->
+            val heard = lines[index]
+            val words = if (text == heardTexts[index]) heard else fitText(text, heard)
+            if (words.isEmpty()) null else richLine(words)
+        }.joinToString("\n")
         if (lrc.isBlank()) return Listening.Unavailable
         _failure.value = null
         return Listening.Wrote(LyricsWithProvider(lrc, ProviderName))
+    }
+
+    /**
+     * Uses the official words of a reference wherever its line clearly matches what was heard; every other line (an
+     * instrumental, a verse from another song in a mashup) keeps the repaired heard words. Null when the reference
+     * covers too little of the recording, which means it belongs to a different version.
+     */
+    private fun mergeReference(reference: List<LyricsEntry>?, texts: List<String>): List<String>? {
+        if (reference == null) return null
+        val refs = reference.filter { it.text.isNotBlank() }
+        if (refs.isEmpty()) return null
+        val refTokens = refs.map { tokens(it.text) }
+        val used = BooleanArray(refs.size)
+        var matched = 0
+        val out = ArrayList<String>(texts.size)
+        for (text in texts) {
+            if (text.isBlank()) {
+                out += text
+                continue
+            }
+            val mine = tokens(text)
+            var best = -1
+            var bestScore = 0f
+            if (mine.isNotEmpty()) {
+                for (i in refs.indices) {
+                    if (used[i]) continue
+                    val other = refTokens[i]
+                    if (other.isEmpty()) continue
+                    val common = mine.count { it in other }
+                    if (common < 2) continue
+                    val score = common.toFloat() / min(mine.size, other.size)
+                    if (score > bestScore) {
+                        bestScore = score
+                        best = i
+                    }
+                }
+            }
+            if (best >= 0 && bestScore >= ReferenceLineMatch) {
+                used[best] = true
+                matched++
+                out += refs[best].text
+            } else {
+                out += text
+            }
+        }
+        val sung = texts.count { it.isNotBlank() }
+        if (matched < MinLines || matched * 2 < sung) return null
+        return out
+    }
+
+    // puts corrected words on the heard line's own clock: the same word count keeps the exact heard times, any other
+    // count shares the line's span by word length
+    private fun fitText(text: String, heard: List<HeardWord>): List<HeardWord> {
+        if (text.isBlank()) return emptyList()
+        val pieces = text.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (pieces.isEmpty()) return emptyList()
+        if (pieces.size == heard.size) {
+            return heard.mapIndexed { index, word -> HeardWord(pieces[index], word.startMs, word.endMs) }
+        }
+        return distribute(text, heard.first().startMs, heard.last().endMs)
+    }
+
+    // one word timed line, shared by the heard copy and the reference aligned copy
+    private fun richLine(words: List<HeardWord>): String = buildString {
+        if (words.isEmpty()) return@buildString
+        append(stamp('[', words.first().startMs))
+        words.forEachIndexed { index, word ->
+            val first = word.text.firstOrNull()
+            if (index > 0 && (first == null || first !in AttachedPunctuation)) append(' ')
+            append(stamp('<', word.startMs))
+            append(word.text)
+        }
+    }
+
+    // every word takes its share of the line's real sung span, so the corrected text lights up with the voice
+    private fun distribute(text: String, fromMs: Long, toMs: Long): List<HeardWord> {
+        val pieces = text.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (pieces.isEmpty()) return emptyList()
+        val span = (toMs - fromMs).coerceAtLeast(pieces.size * MinWordMs)
+        val totalChars = pieces.sumOf { it.length }.coerceAtLeast(1)
+        var at = fromMs
+        val words = ArrayList<HeardWord>(pieces.size)
+        for (piece in pieces) {
+            val share = piece.length.toFloat() / totalChars
+            val end = (at + (span * share).toLong()).coerceAtLeast(at + MinWordMs)
+            words += HeardWord(piece, at, end)
+            at = end
+        }
+        return words
     }
 
     // a model that only times whole sentences still gets word timing: each word takes its share of the sentence's span
@@ -420,19 +528,6 @@ object AiLyrics {
         }
         if (current.isNotEmpty()) lines += current
         return lines
-    }
-
-    // enhanced lrc: [line time]<word time>word<word time>word, which the lyrics page renders word by word
-    private fun toRichLrc(words: List<HeardWord>): String = groupLines(words).take(MaxLines).joinToString("\n") { line ->
-        buildString {
-            append(stamp('[', line.first().startMs))
-            line.forEachIndexed { index, word ->
-                val first = word.text.firstOrNull()
-                if (index > 0 && (first == null || first !in AttachedPunctuation)) append(' ')
-                append(stamp('<', word.startMs))
-                append(word.text)
-            }
-        }
     }
 
     private fun stamp(open: Char, ms: Long): String {
@@ -530,6 +625,110 @@ object AiLyrics {
         return text.trim('-', '–', '—', '>', ' ').trim()
     }
 
+    /**
+     * Asks the chat model to put the official words back on lines that were misheard, using what it knows about the
+     * song (or, with [allowSearch] on a provider that supports it, a live web search); it is also told to send each
+     * section of a remix or mashup back to its own song. Returns one corrected string per heard line, an empty string
+     * for a line that is not sung at all, or null when nothing could be repaired.
+     */
+    private suspend fun repairWithAi(
+        context: Context,
+        preferences: Preferences,
+        mediaMetadata: MediaMetadata,
+        heardTexts: List<String>,
+        allowSearch: Boolean,
+    ): List<String>? {
+        if (heardTexts.size < MinLines) return null
+        val providerId = preferences[AiProviderKey] ?: "OpenRouter"
+        val provider = TranslationProviders.of(providerId)
+        if (!provider.isAi) return null
+        val apiKey = preferences[OpenRouterApiKey].orEmpty()
+        if (!TranslationProviders.hasKeyFor(providerId, apiKey, preferences[DeeplApiKey].orEmpty())) return null
+        val baseUrl = TranslationProviders.chatUrl(providerId, preferences[OpenRouterBaseUrlKey].orEmpty())
+        val model = preferences[OpenRouterModelKey].orEmpty().ifBlank { provider.defaultModel }
+        val canSearch = allowSearch && providerId == "OpenRouter"
+
+        val out = ArrayList<String>(heardTexts.size)
+        var repairedAny = false
+        var index = 0
+        var calls = 0
+        while (index < heardTexts.size && calls < MaxRepairCalls) {
+            val chunk = heardTexts.subList(index, minOf(index + RepairChunk, heardTexts.size))
+            val answer = askRepair(chunk, mediaMetadata, apiKey, baseUrl, model, search = canSearch && calls == 0)
+            if (answer != null && answer.size == chunk.size) {
+                out += answer
+                repairedAny = true
+            } else {
+                // a chunk that could not be checked keeps the heard words with their own times
+                out += chunk
+            }
+            index += chunk.size
+            calls++
+        }
+        return out.takeIf { repairedAny && it.size == heardTexts.size }
+    }
+
+    // the prompt of the lyricist: official words where they are known, heard words kept where they are not
+    private suspend fun askRepair(
+        lines: List<String>,
+        mediaMetadata: MediaMetadata,
+        apiKey: String,
+        baseUrl: String,
+        model: String,
+        search: Boolean,
+    ): List<String>? {
+        val numbered = lines.mapIndexed { index, line -> "${index + 1}. $line" }.joinToString("\n")
+        val song = listOf(mediaMetadata.title, mediaMetadata.artists.joinToString { it.name })
+            .filter { it.isNotBlank() }
+            .joinToString(" — ")
+            .take(200)
+        val system = """
+            Bạn là biên tập viên lời bài hát. Dưới đây là lời đã được nhận dạng tự động từ chính bản thu này; hãy sửa lại cho đúng những gì thực sự được hát.
+            Hãy dùng hiểu biết của bạn về lời chính thức của bài hát (và tìm kiếm web khi có thể) để nhận ra bài hát và sửa những từ bị nghe nhầm.
+            Nếu đây là bản remix, mashup hay liên khúc nhiều bài: hãy nhận ra từng đoạn đang hát bài nào và dùng đúng lời chính thức của bài đó cho đoạn ấy.
+            Quy tắc bắt buộc:
+            - Trả về DUY NHẤT một JSON array gồm đúng ${lines.size} chuỗi, đúng thứ tự từng dòng như đầu vào.
+            - Mỗi chuỗi là lời đã sửa của đúng dòng đó. Không thêm dòng, không bớt dòng, không gộp hay tách dòng.
+            - Dòng nào không phải lời hát (lời dẫn, quảng cáo, tiếng ồn, im lặng) thì trả về chuỗi rỗng "".
+            - Không dịch, giữ nguyên ngôn ngữ gốc. Chỉ sửa chữ, chính tả, dấu câu cho đúng lời hát.
+            - Không bịa thêm lời không được hát trong dòng đó; nếu không chắc thì giữ gần với những gì đã nghe.
+        """.trimIndent()
+        val user = """
+            Bài hát: $song
+
+            Các dòng đã nghe được, theo đúng thứ tự:
+            $numbered
+        """.trimIndent()
+        val first = completeRepair(system, user, lines.size, apiKey, baseUrl, model, search)
+        val answer = first
+            ?: (if (search) completeRepair(system, user, lines.size, apiKey, baseUrl, model, false) else null)
+            ?: return null
+        return parseArray(answer)?.map { it.trim() }?.takeIf { it.size == lines.size }
+    }
+
+    private suspend fun completeRepair(
+        system: String,
+        user: String,
+        lineCount: Int,
+        apiKey: String,
+        baseUrl: String,
+        model: String,
+        search: Boolean,
+    ): String? = withTimeoutOrNull(if (search) 90_000L else 60_000L) {
+        runCatching {
+            OpenRouterService.complete(
+                systemPrompt = system,
+                userPrompt = user,
+                apiKey = apiKey,
+                baseUrl = baseUrl,
+                model = model,
+                maxTokens = (lineCount * 90 + 400).coerceAtMost(8_000),
+                temperature = 0.1,
+                webSearch = search,
+            ).getOrNull()
+        }.getOrNull()
+    }
+
     private suspend fun cleanWithAi(context: Context, lines: List<TimedLine>): List<String>? {
         if (lines.isEmpty()) return null
         val preferences = context.dataStore.data.first()
@@ -599,7 +798,7 @@ object AiLyrics {
         if (start < 0 || end <= start) return null
         return runCatching {
             val array = JSONArray(raw.substring(start, end + 1))
-            (0 until array.length()).map { array.optString(it).trim() }
+            (0 until array.length()).map { if (array.isNull(it)) "" else array.optString(it).trim() }
         }.getOrNull()
     }
 
@@ -624,7 +823,6 @@ object AiLyrics {
     private val AttachedPunctuation = setOf(',', '.', ';', ':', '!', '?', '…', ')', ']', '}', '”', '’', '%')
 
     private const val MinLines = 4
-    private const val MaxLines = 350
     private const val CleanChunk = 60
     private const val MaxCleanChunks = 5
     private const val MaxLineChars = 84
@@ -643,4 +841,10 @@ object AiLyrics {
     // at most 5% of the words may differ: below that the lyrics in hand are treated as right and nothing is replaced
     private const val AgreeRatio = 0.95f
     private const val GoodEnoughRatio = 0.95f
+    // a reference line is accepted as the same sung line at half matching words; less than half the lines covered
+    // means the reference belongs to another version and is ignored
+    private const val ReferenceLineMatch = 0.5f
+    // the repair pass works a block of lines at a time, like the old clean pass, so no answer gets cut off
+    private const val RepairChunk = 50
+    private const val MaxRepairCalls = 12
 }
