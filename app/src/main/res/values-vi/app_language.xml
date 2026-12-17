@@ -14,7 +14,7 @@
     <string name="settings_youtube_translations">Bản dịch từ YouTube</string>
     <string name="settings_sync_lyrics_video">Đồng bộ lời bài hát với video nhạc</string>
     <string name="settings_ai_lyrics">AI nghe nhạc và viết lời</string>
-    <string name="settings_ai_lyrics_desc">Khi chưa nguồn nào có lời, hoặc lời đã lưu không khớp với giọng hát, AI nghe chính bài hát rồi viết từng chữ khớp với giọng. Phụ đề video chỉ là phương án dự phòng.</string>
+    <string name="settings_ai_lyrics_desc">Khi chưa nguồn nào có lời, hoặc lời đã lưu không khớp với giọng hát, Mochy chỉ nghe chính bài hát khi bạn bấm AI nghe, tìm lời chính thức theo tên bài hoặc câu hát rồi khớp vào giọng hát theo từng chữ. Bấm Dừng để huỷ bất cứ lúc nào. Phụ đề video chỉ là phương án dự phòng.</string>
     <string name="lyrics_ai_working">AI đang viết lời…</string>
     <string name="lyrics_ai_listening">AI đang nghe bài hát… %1$d%%</string>
     <string name="lyrics_ai_try">Để AI nghe và viết lời</string>
@@ -29,6 +29,7 @@
     <string name="settings_ai_voice_key_openrouter">Khóa này giống khóa OpenRouter. Hãy chọn OpenRouter ở trên.</string>
     <string name="settings_ai_voice_key_groq">Khóa này giống khóa Groq. Hãy chọn Groq ở trên.</string>
     <string name="lyrics_ai_chip">AI nghe</string>
+    <string name="lyrics_ai_stop">Dừng</string>
     <string name="lyrics_ai_chip_working">Đang nghe %1$d%%</string>
     <string name="lyrics_ai_chip_working_plain">AI đang nghe…</string>
     <string name="lyrics_ai_chip_failed">AI không nghe được</string>

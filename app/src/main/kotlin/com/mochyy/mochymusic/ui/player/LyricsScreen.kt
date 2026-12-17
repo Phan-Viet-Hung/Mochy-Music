@@ -661,6 +661,17 @@ fun LyricsScreen(
                                 color = Color.White.copy(alpha = 0.55f),
                                 textAlign = TextAlign.Center,
                             )
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = stringResource(R.string.lyrics_ai_stop),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFFFFC46B),
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { viewModel.stopAiLyrics() }
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                            )
                         } else {
                             if (aiEmpty) {
                                 Spacer(Modifier.height(8.dp))
@@ -913,6 +924,7 @@ fun LyricsScreen(
                     com.mochyy.mochymusic.lyrics.AiLyrics.clearFailure()
                     mediaMetadata?.let(viewModel::writeAiLyrics)
                 },
+                onStop = viewModel::stopAiLyrics,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = 6.dp, end = 12.dp),
@@ -942,6 +954,7 @@ private fun AiListenChip(
     progress: Float?,
     failure: com.mochyy.mochymusic.lyrics.AiLyrics.Failure?,
     onClick: () -> Unit,
+    onStop: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val shown = failure?.takeIf { songId != null && it.songId == songId }
@@ -970,27 +983,47 @@ private fun AiListenChip(
         }
     }
     Column(horizontalAlignment = Alignment.End, modifier = modifier) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(Color.Black.copy(alpha = 0.46f))
-                .clickable(onClick = onClick)
-                .padding(horizontal = 10.dp, vertical = 7.dp),
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.sparks),
-                contentDescription = null,
-                tint = if (shown != null) Color(0xFFFFC46B) else Color.White.copy(alpha = 0.86f),
-                modifier = Modifier.size(13.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = label,
-                color = Color.White.copy(alpha = 0.9f),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-            )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.Black.copy(alpha = 0.46f))
+                    .then(if (working) Modifier else Modifier.clickable(onClick = onClick))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.sparks),
+                    contentDescription = null,
+                    tint = if (shown != null) Color(0xFFFFC46B) else Color.White.copy(alpha = 0.86f),
+                    modifier = Modifier.size(13.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = label,
+                    color = Color.White.copy(alpha = 0.9f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            if (working) {
+                Spacer(Modifier.width(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xFFB3261E).copy(alpha = 0.82f))
+                        .clickable(onClick = onStop)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.lyrics_ai_stop),
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
         }
         if (reason != null) {
             Spacer(Modifier.height(5.dp))

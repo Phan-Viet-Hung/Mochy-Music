@@ -2,17 +2,24 @@
 
 package com.mochyy.mochymusic.api
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 object OpenRouterService {
     private val client by lazy {
@@ -298,17 +305,17 @@ Output MUST be a JSON array with EXACTLY $lineCount strings."""
                     .addHeader("X-Title", "mochy")
                     .post(jsonBody.toString().toRequestBody(JSON))
                     .build()
-                val response = client.newCall(request).execute()
-                val body = response.body?.string()
-                if (!response.isSuccessful) {
-                    if (response.code >= 500) {
+                val reply = executeCancellable(request)
+                val body = reply.body
+                if (reply.code !in 200..299) {
+                    if (reply.code >= 500) {
                         attempt++
                         kotlinx.coroutines.delay(1_000L * attempt)
                         continue
                     }
                     val message = runCatching {
                         JSONObject(body ?: "").optJSONObject("error")?.optString("message")
-                    }.getOrNull() ?: "HTTP ${response.code}: ${response.message}"
+                    }.getOrNull() ?: "HTTP ${reply.code}: ${reply.message}"
                     return@withContext Result.failure(Exception(message))
                 }
                 val content = body?.let {
@@ -316,6 +323,8 @@ Output MUST be a JSON array with EXACTLY $lineCount strings."""
                         ?.optJSONObject("message")?.optString("content")
                 }?.trim()
                 if (!content.isNullOrBlank()) return@withContext Result.success(content)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (attempt >= 2) return@withContext Result.failure(e)
             }
@@ -323,5 +332,25 @@ Output MUST be a JSON array with EXACTLY $lineCount strings."""
             kotlinx.coroutines.delay(1_000L * attempt)
         }
         Result.failure(Exception("The AI service did not answer"))
+    }
+
+    private class HttpReply(val code: Int, val body: String?, val message: String)
+
+    // the chat call is cancellable so stopping the lyricist by hand aborts the request instead of waiting it out
+    private suspend fun executeCancellable(request: Request): HttpReply = suspendCancellableCoroutine { cont ->
+        val call = client.newCall(request)
+        cont.invokeOnCancellation { runCatching { call.cancel() } }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resume(HttpReply(0, null, e.message ?: "network error"))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val reply = runCatching {
+                    response.use { r -> HttpReply(r.code, r.body?.string(), r.message) }
+                }.getOrElse { HttpReply(0, null, it.message ?: "network error") }
+                if (cont.isActive) cont.resume(reply)
+            }
+        })
     }
 }

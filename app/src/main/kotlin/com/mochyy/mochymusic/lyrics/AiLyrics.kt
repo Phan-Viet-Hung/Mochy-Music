@@ -26,7 +26,10 @@ import com.mochyy.mochymusic.module.catalog.VideoCaptionsInfo
 import com.mochyy.mochymusic.ui.player.findOfficialMusicVideoId
 import com.mochyy.mochymusic.utils.OfflineMode
 import com.mochyy.mochymusic.utils.dataStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,8 +49,6 @@ object AiLyrics {
 
     private class TimedLine(val startMs: Long, var endMs: Long, var text: String)
 
-    private class HeardWord(val text: String, var startMs: Long, var endMs: Long)
-
     // a song that had nothing to listen to is left alone for a while instead of asking the captions again on every play
     private val misses = LruCache<String, Long>(96)
 
@@ -64,6 +65,12 @@ object AiLyrics {
     val failure: StateFlow<Failure?> = _failure.asStateFlow()
 
     fun clearFailure() {
+        _failure.value = null
+    }
+
+    /** The listener was stopped by hand: nothing is running any more, so progress and old errors are cleared. */
+    fun clearProgress() {
+        _listenProgress.value = null
         _failure.value = null
     }
 
@@ -147,7 +154,10 @@ object AiLyrics {
 
         val cleaned = cleanWithAi(context, lines)
         if (cleaned != null && cleaned.size == lines.size) {
-            lines = lines.mapIndexed { index, line -> line.also { it.text = cleaned[index].ifBlank { line.text } } }
+            lines = lines.mapIndexed { index, line ->
+                val tidy = cleanLineText(cleaned[index])
+                line.also { it.text = tidy.ifBlank { cleanLineText(line.text) } }
+            }
         }
 
         val lrc = toLrc(lines)
@@ -165,15 +175,27 @@ object AiLyrics {
             mediaMetadata.id
         } else {
             withTimeoutOrNull(15_000L) {
-                runCatching {
+                try {
                     findOfficialMusicVideoId(
                         mediaMetadata.title,
                         mediaMetadata.artists.joinToString { it.name },
                     )
-                }.getOrNull()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    null
+                }
             }
         } ?: return null
-        return withTimeoutOrNull(15_000L) { runCatching { VideoCaptionSource.captions(videoId) }.getOrNull() }
+        return withTimeoutOrNull(15_000L) {
+            try {
+                VideoCaptionSource.captions(videoId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
     }
 
     // auto captions follow the sung words; uploaded tracks are often a translation and only used when there is nothing else
@@ -207,6 +229,8 @@ object AiLyrics {
         object Agreed : Listening
         class Wrote(val lyrics: LyricsWithProvider) : Listening
     }
+
+    private class SongSegment(val fromLine: Int, val song: CanonicalSong?)
 
     private suspend fun listen(
         context: Context,
@@ -242,11 +266,17 @@ object AiLyrics {
             .take(220)
 
         _listenProgress.value = 0f
-        // one folder per song, so two runs never delete each other's slices
-        val dir = File(File(context.cacheDir, "ai-lyrics"), mediaMetadata.id.hashCode().toString())
-        val chunks = runCatching {
+        // one folder per run, so a stopped run can clean up without touching a newer run for the same song
+        val dir = File(File(context.cacheDir, "ai-lyrics"), "${mediaMetadata.id.hashCode()}-${System.nanoTime()}")
+        val chunks: List<AiLyricsAudio.Chunk> = try {
             AiLyricsAudio.chunks(mediaMetadata, dir) { heard -> _listenProgress.value = heard * 0.35f }
-        }.getOrNull().orEmpty()
+        } catch (e: CancellationException) {
+            runCatching { dir.deleteRecursively() }
+            _listenProgress.value = null
+            throw e
+        } catch (e: Exception) {
+            emptyList()
+        }
         if (chunks.isEmpty()) {
             runCatching { dir.deleteRecursively() }
             _listenProgress.value = null
@@ -260,7 +290,8 @@ object AiLyrics {
         var lastError: String? = null
         try {
             for ((index, chunk) in chunks.withIndex()) {
-                _listenProgress.value = 0.35f + 0.65f * index / chunks.size
+                currentCoroutineContext().ensureActive()
+                _listenProgress.value = 0.35f + 0.5f * index / chunks.size
                 val bytes = runCatching { chunk.file.readBytes() }.getOrNull()
                 val outcome = if (bytes == null) null else SpeechToText.transcribeOutcome(
                     audio = bytes,
@@ -340,27 +371,211 @@ object AiLyrics {
             }
         }
 
-        // the lyrics a provider already found are usually the right words even when the singing is hard to hear; the
-        // recording is then only the clock, line by line, so a mashup keeps repaired heard words for the parts no
-        // reference covers
-        val reference = existing
-            ?.let { runCatching { LyricsUtils.parseLyrics(it) }.getOrNull() }
-            ?.filter { !it.isBackground && it.text.isNotBlank() }
-            ?.takeIf { it.size >= MinLines }
-        val lines = groupLines(ordered)
-        val heardTexts = lines.map { line -> line.joinToString(" ") { it.text } }
-        // a remix, a mashup, or a song no source had: the chat model uses the official words it knows to repair what
-        // was misheard, drops what is not sung, and sends each section back to its own song before it is timed
-        val repaired = repairWithAi(context, preferences, mediaMetadata, heardTexts, allowSearch = reference == null)
-        val texts = mergeReference(reference, repaired ?: heardTexts) ?: repaired ?: heardTexts
-        val lrc = texts.mapIndexedNotNull { index, text ->
-            val heard = lines[index]
-            val words = if (text == heardTexts[index]) heard else fitText(text, heard)
-            if (words.isEmpty()) null else richLine(words)
-        }.joinToString("\n")
-        if (lrc.isBlank()) return Listening.Unavailable
+        // fold the heard words into sung lines exactly as the transcriber paused them, then look the original song up:
+        // title first (including the copy Mochy already saved), then the heard lyric phrase, then the AI web lookup;
+        // a later stretch that stops matching the first song is treated as another song of a remix / mashup
+        val heardLines = groupLines(ordered).map { words ->
+            HeardLine(words.map { word ->
+                HeardWord(cleanLineText(word.text), word.startMs, word.endMs)
+            }.filter { it.text.isNotBlank() })
+        }.filter { it.words.isNotEmpty() }
+        if (heardLines.isEmpty()) {
+            fail(mediaMetadata.id, Failure.Reason.NothingHeard)
+            return Listening.Unavailable
+        }
+
+        _listenProgress.value = 0.88f
+        val segments = try {
+            identifySegments(preferences, mediaMetadata, existing, heardLines)
+        } finally {
+            _listenProgress.value = null
+        }
+        val finalLines = assembleLyrics(context, preferences, mediaMetadata, heardLines, segments)
+        if (finalLines.isEmpty()) {
+            fail(mediaMetadata.id, Failure.Reason.NothingHeard)
+            return Listening.Unavailable
+        }
+        val lrc = finalLines.mapNotNull { words -> if (words.isEmpty()) null else richLine(words) }.joinToString("\n")
+        if (lrc.isBlank()) {
+            fail(mediaMetadata.id, Failure.Reason.NothingHeard)
+            return Listening.Unavailable
+        }
         _failure.value = null
         return Listening.Wrote(LyricsWithProvider(lrc, ProviderName))
+    }
+
+    // Splits the heard lines into stretches of original songs. The first 3-5 heard lines decide the main song by
+    // title first; whenever 3 or more following lines stop matching it, the next 3-5 lines are looked up as a new
+    // original song (a remix or mashup), and the same is repeated to the end.
+    private suspend fun identifySegments(
+        preferences: Preferences,
+        mediaMetadata: MediaMetadata,
+        existingLyrics: String?,
+        lines: List<HeardLine>,
+    ): List<SongSegment> {
+        if (lines.isEmpty()) return emptyList()
+        val firstProbes = lines.take(ProbeLines).map { it.text }
+        var firstSong = findCanonical(preferences, mediaMetadata, firstProbes, tryTitle = true, existingLyrics = existingLyrics)
+        if (firstSong == null && lines.size > ProbeLines) {
+            val moreProbes = lines.take(minOf(ProbeLines * 2, lines.size)).map { it.text }
+            firstSong = findCanonical(preferences, mediaMetadata, moreProbes, tryTitle = true, existingLyrics = existingLyrics)
+        }
+        val first = firstSong ?: return listOf(SongSegment(0, null))
+
+        val segments = ArrayList<SongSegment>()
+        segments += SongSegment(0, first)
+        var current: CanonicalSong = first
+        var scan = 0
+        while (scan < lines.size) {
+            if (LyricsFinder.matchesSongLine(lines[scan].text, current)) {
+                scan++
+                continue
+            }
+            var runEnd = scan
+            while (runEnd < lines.size && !LyricsFinder.matchesSongLine(lines[runEnd].text, current)) runEnd++
+            if (runEnd - scan < MixSwitchLines) {
+                scan = runEnd
+                continue
+            }
+            val probes = lines.subList(scan, minOf(runEnd, scan + ProbeLines)).map { it.text }
+            val nextSong = findCanonical(preferences, mediaMetadata, probes, tryTitle = false, existingLyrics = null)
+            if (nextSong != null) {
+                val identified = nextSong
+                if (sameSong(identified, current)) {
+                    scan = runEnd
+                    continue
+                }
+                segments += SongSegment(scan, identified)
+                current = identified
+                continue
+            }
+            // no original found for these lines: keep them as a fallback stretch instead of forcing the previous
+            // song's words on them, then resume the previous song if its lines come back later
+            segments += SongSegment(scan, null)
+            if (runEnd < lines.size) {
+                segments += SongSegment(runEnd, current)
+                scan = runEnd
+                continue
+            }
+            break
+        }
+        return segments.sortedBy { it.fromLine }.distinctBy { it.fromLine }
+    }
+
+    private fun sameSong(a: CanonicalSong, b: CanonicalSong): Boolean =
+        a.lines == b.lines || (
+            a.title.isNotBlank() && a.artist.isNotBlank() &&
+                a.title.equals(b.title, ignoreCase = true) && a.artist.equals(b.artist, ignoreCase = true)
+            )
+
+    private suspend fun findCanonical(
+        preferences: Preferences,
+        mediaMetadata: MediaMetadata,
+        probes: List<String>,
+        tryTitle: Boolean,
+        existingLyrics: String?,
+    ): CanonicalSong? {
+        val usable = probes.map { cleanLineText(it) }.filter { it.isNotBlank() }.take(ProbeLines)
+            .ifEmpty { probes.map { it.trim() }.filter { it.isNotBlank() }.take(ProbeLines) }
+        if (usable.isEmpty()) return null
+        val title = mediaMetadata.title
+        val artist = mediaMetadata.artists.joinToString { it.name }
+
+        // 1. by the song's own name in the library, including lyrics Mochy already found for that title, then LRCLIB
+        if (tryTitle) {
+            val fromLibrary = LyricsFinder.fromProviderLyrics(existingLyrics, title, artist)
+            if (fromLibrary != null && LyricsFinder.probeScore(fromLibrary, usable) >= CanonicalProbeMatch) return fromLibrary
+            val byTitle = LyricsFinder.searchByTitle(title, artist, mediaMetadata.duration)
+            bestCanonical(byTitle, usable)?.let { return it }
+        }
+
+        // 2. by a heard line itself: LRCLIB's phrase search, checked against every probe line before it is accepted
+        val queries = usable.sortedByDescending { it.length }.take(3)
+        for (query in queries) {
+            val byPhrase = LyricsFinder.searchByPhrase(query)
+            bestCanonical(byPhrase, usable)?.let { return it }
+        }
+
+        // 3. the chat model with web search names the original song from the heard lines
+        val providerId = preferences[AiProviderKey] ?: "OpenRouter"
+        val provider = TranslationProviders.of(providerId)
+        if (provider.isAi) {
+            val apiKey = preferences[OpenRouterApiKey].orEmpty()
+            if (TranslationProviders.hasKeyFor(providerId, apiKey, preferences[DeeplApiKey].orEmpty())) {
+                val baseUrl = TranslationProviders.chatUrl(providerId, preferences[OpenRouterBaseUrlKey].orEmpty())
+                val model = preferences[OpenRouterModelKey].orEmpty().ifBlank { provider.defaultModel }
+                val identified = LyricsFinder.identifyByPhrase(
+                    heardLines = usable,
+                    titleHint = if (tryTitle) title else "",
+                    artistHint = if (tryTitle) artist else "",
+                    apiKey = apiKey,
+                    baseUrl = baseUrl,
+                    model = model,
+                    webSearch = providerId == "OpenRouter",
+                )
+                if (identified != null && LyricsFinder.probeScore(identified, usable) >= CanonicalProbeMatch) {
+                    return identified
+                }
+            }
+        }
+        return null
+    }
+
+    private fun bestCanonical(candidates: List<CanonicalSong>, probes: List<String>): CanonicalSong? {
+        var best: CanonicalSong? = null
+        var bestScore = 0f
+        for (candidate in candidates) {
+            if (candidate.lines.size < 2) continue
+            val score = LyricsFinder.probeScore(candidate, probes)
+            if (score > bestScore) {
+                bestScore = score
+                best = candidate
+            }
+        }
+        return best?.takeIf { bestScore >= CanonicalProbeMatch }
+    }
+
+    // Aligns each stretch to its original song's own line breaks and timing, or cleans the heard words when no
+    // original was found; the final timing comparison repeats until the word layout stops changing.
+    private suspend fun assembleLyrics(
+        context: Context,
+        preferences: Preferences,
+        mediaMetadata: MediaMetadata,
+        heardLines: List<HeardLine>,
+        segments: List<SongSegment>,
+    ): List<List<HeardWord>> {
+        val out = ArrayList<List<HeardWord>>()
+        val ordered = segments.ifEmpty { listOf(SongSegment(0, null)) }
+        for ((index, segment) in ordered.withIndex()) {
+            val start = segment.fromLine.coerceIn(0, heardLines.size)
+            val end = (ordered.getOrNull(index + 1)?.fromLine ?: heardLines.size).coerceIn(start, heardLines.size)
+            if (start >= end) continue
+            val slice = heardLines.subList(start, end)
+            val song = segment.song
+            if (song != null) {
+                val aligned = LyricsFinder.alignSection(song, slice)
+                if (aligned != null && aligned.isNotEmpty()) {
+                    out += aligned
+                    continue
+                }
+            }
+            val texts = slice.map { cleanLineText(it.text) }
+            val repaired = repairWithAi(context, preferences, mediaMetadata, texts, allowSearch = true)
+            val chosen = repaired?.takeIf { it.size == texts.size } ?: texts
+            for (i in slice.indices) {
+                val lineText = cleanLineText(chosen[i])
+                if (lineText.isBlank()) continue
+                val heardLine = slice[i]
+                val words = if (lineText.equals(cleanLineText(heardLine.text), ignoreCase = true)) {
+                    heardLine.words.map { HeardWord(cleanLineText(it.text), it.startMs, it.endMs) }
+                        .filter { it.text.isNotBlank() }
+                } else {
+                    fitText(lineText, heardLine.words)
+                }
+                if (words.isNotEmpty()) out += words
+            }
+        }
+        return LyricsFinder.refineTiming(out)
     }
 
     /**
@@ -483,11 +698,14 @@ object AiLyrics {
         if (NoiseTag.matches(text) && text.trim('[', '(', '（', ']', ')', '）').lowercase(Locale.ROOT) in NoiseWords) return null
         if (text.none { it.isLetterOrDigit() }) {
             // punctuation alone still belongs to the word before it
-            return text
+            return LyricsFinder.tidyText(text).ifBlank { null }
         }
         text = text.replace('<', ' ').replace('>', ' ').trim()
-        return text.ifBlank { null }
+        return LyricsFinder.tidyText(text).ifBlank { null }
     }
+
+    private fun cleanLineText(raw: String): String = LyricsFinder.tidyText(raw)
+
 
     // whether the lines in hand say the same words as what was heard; tolerant, because a sung line never transcribes identically
     private fun agrees(existing: List<LyricsEntry>, heard: List<HeardWord>): Boolean {
@@ -622,7 +840,7 @@ object AiLyrics {
         text = MusicNote.replace(text, " ")
         text = SpeakerPrefix.replace(text, "")
         text = text.replace(Regex("\\s+"), " ").trim()
-        return text.trim('-', '–', '—', '>', ' ').trim()
+        return cleanLineText(text.trim('-', '–', '—', '>', ' ').trim())
     }
 
     /**
@@ -638,7 +856,7 @@ object AiLyrics {
         heardTexts: List<String>,
         allowSearch: Boolean,
     ): List<String>? {
-        if (heardTexts.size < MinLines) return null
+        if (heardTexts.isEmpty()) return null
         val providerId = preferences[AiProviderKey] ?: "OpenRouter"
         val provider = TranslationProviders.of(providerId)
         if (!provider.isAi) return null
@@ -715,7 +933,7 @@ object AiLyrics {
         model: String,
         search: Boolean,
     ): String? = withTimeoutOrNull(if (search) 90_000L else 60_000L) {
-        runCatching {
+        try {
             OpenRouterService.complete(
                 systemPrompt = system,
                 userPrompt = user,
@@ -726,7 +944,11 @@ object AiLyrics {
                 temperature = 0.1,
                 webSearch = search,
             ).getOrNull()
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private suspend fun cleanWithAi(context: Context, lines: List<TimedLine>): List<String>? {
@@ -776,7 +998,7 @@ object AiLyrics {
             $numbered
         """.trimIndent()
         val answer = withTimeoutOrNull(45_000L) {
-            runCatching {
+            try {
                 OpenRouterService.complete(
                     systemPrompt = system,
                     userPrompt = user,
@@ -786,7 +1008,11 @@ object AiLyrics {
                     maxTokens = (chunk.size * 80 + 300).coerceAtMost(8_000),
                     temperature = 0.15,
                 ).getOrNull()
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
         } ?: return null
         val array = parseArray(answer) ?: return null
         return array.takeIf { it.size == chunk.size }
@@ -848,4 +1074,8 @@ object AiLyrics {
     // the repair pass works a block of lines at a time, like the old clean pass, so no answer gets cut off
     private const val RepairChunk = 50
     private const val MaxRepairCalls = 12
+    // the first 3-5 heard lines name the song; 3 lines from another song mark a remix / mashup stretch
+    private const val ProbeLines = 5
+    private const val MixSwitchLines = 3
+    private const val CanonicalProbeMatch = 0.5f
 }

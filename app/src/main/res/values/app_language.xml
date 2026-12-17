@@ -14,7 +14,7 @@
     <string name="settings_youtube_translations">Translations from YouTube</string>
     <string name="settings_sync_lyrics_video">Sync lyrics to music videos</string>
     <string name="settings_ai_lyrics">AI writes lyrics by listening</string>
-    <string name="settings_ai_lyrics_desc">When no source has lyrics, or the saved ones do not fit what is sung, AI listens to the song itself and writes each word timed to the voice. Captions are the fallback.</string>
+    <string name="settings_ai_lyrics_desc">When no source has lyrics, or the saved ones do not fit what is sung, Mochy only listens to the song when you press AI listen, looks up the official lyrics by title or heard line, and fits them to the voice word by word. Press Stop to cancel at any time. Captions are the fallback.</string>
     <string name="lyrics_ai_working">AI is writing the lyrics…</string>
     <string name="lyrics_ai_try">Let AI listen and write the lyrics</string>
     <string name="lyrics_ai_none">Nothing could be heard in this song, and it has no captions to fall back on</string>
@@ -30,6 +30,7 @@
     <string name="settings_ai_voice_key_openrouter">This looks like an OpenRouter key. Pick OpenRouter above.</string>
     <string name="settings_ai_voice_key_groq">This looks like a Groq key. Pick Groq above.</string>
     <string name="lyrics_ai_chip">AI listen</string>
+    <string name="lyrics_ai_stop">Stop</string>
     <string name="lyrics_ai_chip_working">Listening %1$d%%</string>
     <string name="lyrics_ai_chip_working_plain">AI listening…</string>
     <string name="lyrics_ai_chip_failed">AI can\'t hear</string>

@@ -127,12 +127,7 @@ constructor(
             candidates = candidates + fetchIndexed(mediaMetadata, lastResort)
             best = withContext(Dispatchers.Default) { pickBest(mediaMetadata, candidates, providers.size, orderFirst) }
         }
-        // no source answered, or the saved answer is untimed or disagrees with the song's own captions:
-        // listen to the captions and write timed lines before giving up on the song
-        AiLyrics.generate(context, mediaMetadata, best?.lyrics)?.let { written ->
-            bestCache.put(mediaMetadata.id, written)
-            return written
-        }
+        // never asks the AI listener here: the recording is only heard after the listener presses AI listen by hand
         if (best == null) return LyricsWithProvider(LYRICS_NOT_FOUND, "Unknown")
         val result = LyricsWithProvider(best.lyrics, best.providerName)
         bestCache.put(mediaMetadata.id, result)

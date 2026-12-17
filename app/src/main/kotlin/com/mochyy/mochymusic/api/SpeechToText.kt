@@ -5,7 +5,10 @@ package com.mochyy.mochymusic.api
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -13,9 +16,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 // the listening half of the AI lyricist: a speech-to-text model hears a slice of the recording and answers with the
 // sung words and their own start and end times, which is what lets the lyrics page light each word as it is sung
@@ -320,32 +326,51 @@ object SpeechToText {
 
     private class Reply(val body: String?, val error: String?)
 
-    private fun post(url: String, apiKey: String, body: RequestBody, bearer: Boolean): Reply = runCatching {
-        val request = Request.Builder()
-            .url(url)
-            .apply {
-                if (bearer) header("Authorization", "Bearer $apiKey") else header("x-goog-api-key", apiKey)
+    // a cancellable request: stopping the listener by hand aborts the call itself instead of waiting out the timeout
+    private suspend fun post(url: String, apiKey: String, body: RequestBody, bearer: Boolean): Reply =
+        suspendCancellableCoroutine { cont ->
+            val request = runCatching {
+                Request.Builder()
+                    .url(url)
+                    .apply {
+                        if (bearer) header("Authorization", "Bearer $apiKey") else header("x-goog-api-key", apiKey)
+                    }
+                    .post(body)
+                    .build()
+            }.getOrNull()
+            if (request == null) {
+                if (cont.isActive) cont.resume(Reply(null, "bad address"))
+                return@suspendCancellableCoroutine
             }
-            .post(body)
-            .build()
-        client.newCall(request).execute().use { response ->
-            val text = response.body.string()
-            if (!response.isSuccessful) {
-                Log.w("SpeechToText", "Transcription failed: ${response.code} ${text.take(300)}")
-                val reason = runCatching { JSONObject(text) }
-                    .getOrNull()
-                    ?.optJSONObject("error")
-                    ?.optString("message")
-                    ?.takeIf { it.isNotBlank() }
-                Reply(null, reason?.take(120) ?: "HTTP ${response.code}")
-            } else {
-                Reply(text, null)
-            }
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    Log.w("SpeechToText", "Transcription failed", e)
+                    if (cont.isActive) cont.resume(Reply(null, e.message?.take(120) ?: "network error"))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val reply = runCatching {
+                        response.use { r ->
+                            val text = r.body?.string().orEmpty()
+                            if (!r.isSuccessful) {
+                                Log.w("SpeechToText", "Transcription failed: ${r.code} ${text.take(300)}")
+                                val reason = runCatching { JSONObject(text) }
+                                    .getOrNull()
+                                    ?.optJSONObject("error")
+                                    ?.optString("message")
+                                    ?.takeIf { it.isNotBlank() }
+                                Reply(null, reason?.take(120) ?: "HTTP ${r.code}")
+                            } else {
+                                Reply(text, null)
+                            }
+                        }
+                    }.getOrElse { Reply(null, it.message?.take(120) ?: "network error") }
+                    if (cont.isActive) cont.resume(reply)
+                }
+            })
         }
-    }.getOrElse {
-        Log.w("SpeechToText", "Transcription failed", it)
-        Reply(null, it.message?.take(120) ?: "network error")
-    }
 
     private fun parse(raw: String): Result? {
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
