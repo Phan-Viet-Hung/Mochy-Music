@@ -441,7 +441,7 @@ object AiLyrics {
             val nextSong = findCanonical(preferences, mediaMetadata, probes, tryTitle = false, existingLyrics = null)
             if (nextSong != null) {
                 val identified = nextSong
-                if (sameSong(identified, current)) {
+                if (sameSong(identified, current) || segments.lastOrNull()?.fromLine == scan) {
                     scan = runEnd
                     continue
                 }
