@@ -259,11 +259,20 @@ object AiLyrics {
             TranslationProviders.chatUrl(providerId, preferences[OpenRouterBaseUrlKey].orEmpty()),
         )
         val model = SpeechToText.modelFor(providerId, preferences[AiSttModelKey].orEmpty())
-        // the title and artist bias names and spellings the model might otherwise guess at
-        val prompt = listOf(mediaMetadata.title, mediaMetadata.artists.joinToString { it.name })
-            .filter { it.isNotBlank() }
-            .joinToString(" - ")
-            .take(220)
+        // the library title is deliberately not sent as a prompt: a Chinese or Russian video title made the model
+        // answer every slice in that language, which is how a Vietnamese verse came back as Chinese characters. The
+        // instruction only asks for the language actually being sung, and each slice is checked against it.
+        val prompt = "Lyrics sung in this clip. Transcribe the words exactly, in the language they are sung, " +
+            "never translate. The song may mix several languages."
+        // only a Vietnamese song is corrected by force: its title is a reliable sign, and Vietnamese heard as Chinese
+        // or Russian is the failure this guards against. A song whose title is in another script is left to auto
+        // detection, because forcing the title's language would mangle a Vietnamese verse inside a foreign-titled mix.
+        val expectedLanguage = LyricsFinder.languageHint(
+            mediaMetadata.title,
+            mediaMetadata.artists.joinToString { it.name },
+            mediaMetadata.album?.title.orEmpty(),
+        )?.takeIf { it == "vi" }
+        val expectedScript = LyricsFinder.scriptOfLanguage(expectedLanguage)
 
         _listenProgress.value = 0f
         // one folder per run, so a stopped run can clean up without touching a newer run for the same song
@@ -293,7 +302,7 @@ object AiLyrics {
                 currentCoroutineContext().ensureActive()
                 _listenProgress.value = 0.35f + 0.5f * index / chunks.size
                 val bytes = runCatching { chunk.file.readBytes() }.getOrNull()
-                val outcome = if (bytes == null) null else SpeechToText.transcribeOutcome(
+                var outcome = if (bytes == null) null else SpeechToText.transcribeOutcome(
                     audio = bytes,
                     format = "wav",
                     endpoint = endpoint,
@@ -301,12 +310,36 @@ object AiLyrics {
                     model = model,
                     prompt = prompt,
                 )
-                val result = outcome?.result
+                var result = outcome?.result
+                // a slice answered in a script this song is not in, with the model unsure of itself, is heard again in
+                // the song's own language; a confident answer in another script is a real language change of a mashup
+                if (bytes != null && result != null && needsSecondHearing(result, expectedLanguage, expectedScript)) {
+                    val retry = SpeechToText.transcribeOutcome(
+                        audio = bytes,
+                        format = "wav",
+                        endpoint = endpoint,
+                        apiKey = apiKey,
+                        model = model,
+                        prompt = prompt,
+                        language = expectedLanguage,
+                    )
+                    val retryResult = retry?.result
+                    if (retryResult != null && retryResult.words.isNotEmpty()) {
+                        result = retryResult
+                        outcome = retry
+                    }
+                }
+                // the model was unsure and still answered in a script this song never uses: writing it would put
+                // Chinese or Russian words into a Vietnamese line, so the slice is dropped instead
+                val unusable = result != null && isForeignScript(result, expectedScript)
+                if (unusable) result = null
                 if (result == null) {
-                    outcome?.error?.let { lastError = it }
-                    // a provider that cannot hear at all would fail every slice, so two in a row end the listening and
-                    // the captions take over; one failure on its own is just a retry with the next slice
-                    if (++failed >= 2) break
+                    if (!unusable) {
+                        outcome?.error?.let { lastError = it }
+                        // a provider that cannot hear at all would fail every slice, so two in a row end the listening
+                        // and the captions take over; one failure on its own is just a retry with the next slice
+                        if (++failed >= 2) break
+                    }
                     continue
                 }
                 failed = 0
@@ -405,8 +438,8 @@ object AiLyrics {
     }
 
     // Splits the heard lines into stretches of original songs. The first 3-5 heard lines decide the main song by
-    // title first; whenever 3 or more following lines stop matching it, the next 3-5 lines are looked up as a new
-    // original song (a remix or mashup), and the same is repeated to the end.
+    // title first; whenever 2 or more following lines stop matching it, the next lines are looked up as a new original
+    // song (a remix or mashup), and the same is repeated to the end.
     private suspend fun identifySegments(
         preferences: Preferences,
         mediaMetadata: MediaMetadata,
@@ -420,44 +453,73 @@ object AiLyrics {
             val moreProbes = lines.take(minOf(ProbeLines * 2, lines.size)).map { it.text }
             firstSong = findCanonical(preferences, mediaMetadata, moreProbes, tryTitle = true, existingLyrics = existingLyrics)
         }
-        val first = firstSong ?: return listOf(SongSegment(0, null))
 
         val segments = ArrayList<SongSegment>()
-        segments += SongSegment(0, first)
-        var current: CanonicalSong = first
+        val identifiedFromLines = HashSet<Int>()
+        var current: CanonicalSong? = firstSong
         var scan = 0
+        var lookups = if (firstSong != null) 1 else 2
+
+        if (current == null) {
+            // the title found nothing: sample a few stretches from the start, so a mashup whose first lines are an
+            // intro or noise still gets the song it really opens with
+            while (scan + MixSwitchLines <= lines.size && lookups < MaxSegmentLookups) {
+                val probes = lines.subList(scan, minOf(scan + ProbeLines, lines.size)).map { it.text }
+                val song = findCanonical(preferences, mediaMetadata, probes, tryTitle = false, existingLyrics = null)
+                lookups++
+                identifiedFromLines += scan
+                if (song != null) {
+                    if (scan > 0) segments += SongSegment(0, null)
+                    segments += SongSegment(scan, song)
+                    current = song
+                    break
+                }
+                if (segments.lastOrNull()?.song != null || segments.isEmpty()) segments += SongSegment(scan, null)
+                scan += ProbeLines
+            }
+            if (current == null) return listOf(SongSegment(0, null))
+        } else {
+            segments += SongSegment(0, current)
+        }
+
         while (scan < lines.size) {
-            if (LyricsFinder.matchesSongLine(lines[scan].text, current)) {
+            val song = current
+            if (song != null && LyricsFinder.matchesSongLine(lines[scan].text, song)) {
                 scan++
                 continue
             }
-            var runEnd = scan
-            while (runEnd < lines.size && !LyricsFinder.matchesSongLine(lines[runEnd].text, current)) runEnd++
+            val runEnd = if (song == null) {
+                minOf(lines.size, scan + ProbeLines)
+            } else {
+                var end = scan
+                while (end < lines.size && !LyricsFinder.matchesSongLine(lines[end].text, song)) end++
+                end
+            }
             if (runEnd - scan < MixSwitchLines) {
+                scan = runEnd
+                continue
+            }
+            if (scan in identifiedFromLines || lookups >= MaxSegmentLookups) {
                 scan = runEnd
                 continue
             }
             val probes = lines.subList(scan, minOf(runEnd, scan + ProbeLines)).map { it.text }
             val nextSong = findCanonical(preferences, mediaMetadata, probes, tryTitle = false, existingLyrics = null)
-            if (nextSong != null) {
-                val identified = nextSong
-                if (sameSong(identified, current) || segments.lastOrNull()?.fromLine == scan) {
-                    scan = runEnd
-                    continue
-                }
-                segments += SongSegment(scan, identified)
-                current = identified
+            lookups++
+            identifiedFromLines += scan
+            val previous = current
+            if (nextSong != null && (previous == null || !sameSong(nextSong, previous))) {
+                val known = segments.indexOfLast { it.fromLine == scan }
+                if (known >= 0) segments[known] = SongSegment(scan, nextSong) else segments += SongSegment(scan, nextSong)
+                current = nextSong
                 continue
             }
-            // no original found for these lines: keep them as a fallback stretch instead of forcing the previous
-            // song's words on them, then resume the previous song if its lines come back later
-            segments += SongSegment(scan, null)
-            if (runEnd < lines.size) {
-                segments += SongSegment(runEnd, current)
-                scan = runEnd
-                continue
+            // no original found for these lines: keep them as heard words instead of forcing the previous song's
+            // words on them, then keep scanning for a later stretch that can be identified
+            if (segments.none { it.fromLine == scan } && (segments.lastOrNull()?.song != null || segments.isEmpty())) {
+                segments += SongSegment(scan, null)
             }
-            break
+            scan = runEnd
         }
         return segments.sortedBy { it.fromLine }.distinctBy { it.fromLine }
     }
@@ -481,22 +543,22 @@ object AiLyrics {
         val title = mediaMetadata.title
         val artist = mediaMetadata.artists.joinToString { it.name }
 
-        // 1. by the song's own name in the library, including lyrics Mochy already found for that title, then LRCLIB
+        // 1. by the song's own name in the library, including lyrics Mochy already found for that title, then LRCLIB.
+        // A cleaned title that matches a found song exactly is trusted even when the transcriber misheard many lines:
+        // the title is a stronger signal than the speech, and dropping a correct original was how misheard words won.
         if (tryTitle) {
             val fromLibrary = LyricsFinder.fromProviderLyrics(existingLyrics, title, artist)
-            if (fromLibrary != null && LyricsFinder.probeScore(fromLibrary, usable) >= CanonicalProbeMatch) return fromLibrary
+            if (fromLibrary != null &&
+                (LyricsFinder.titleMatches(fromLibrary, title) ||
+                    LyricsFinder.probeScore(fromLibrary, usable) >= CanonicalProbeMatch)
+            ) return fromLibrary
             val byTitle = LyricsFinder.searchByTitle(title, artist, mediaMetadata.duration)
+            byTitle.firstOrNull { LyricsFinder.titleMatches(it, title) && it.lines.size >= 2 }?.let { return it }
             bestCanonical(byTitle, usable)?.let { return it }
         }
 
-        // 2. by a heard line itself: LRCLIB's phrase search, checked against every probe line before it is accepted
-        val queries = usable.sortedByDescending { it.length }.take(3)
-        for (query in queries) {
-            val byPhrase = LyricsFinder.searchByPhrase(query)
-            bestCanonical(byPhrase, usable)?.let { return it }
-        }
-
-        // 3. the chat model with web search names the original song from the heard lines
+        // 2. the chat model names the original song from the heard lines, then its official words are looked up by
+        // that name and checked against the recording; the model's own copy is only used when no source has the song
         val providerId = preferences[AiProviderKey] ?: "OpenRouter"
         val provider = TranslationProviders.of(providerId)
         if (provider.isAi) {
@@ -512,10 +574,12 @@ object AiLyrics {
                     baseUrl = baseUrl,
                     model = model,
                     webSearch = providerId == "OpenRouter",
+                    durationSec = mediaMetadata.duration,
                 )
-                if (identified != null && LyricsFinder.probeScore(identified, usable) >= CanonicalProbeMatch) {
-                    return identified
-                }
+                if (identified != null &&
+                    (LyricsFinder.titleMatches(identified, title) ||
+                        LyricsFinder.probeScore(identified, usable) >= CanonicalProbeMatch)
+                ) return identified
             }
         }
         return null
@@ -576,54 +640,6 @@ object AiLyrics {
             }
         }
         return LyricsFinder.refineTiming(out)
-    }
-
-    /**
-     * Uses the official words of a reference wherever its line clearly matches what was heard; every other line (an
-     * instrumental, a verse from another song in a mashup) keeps the repaired heard words. Null when the reference
-     * covers too little of the recording, which means it belongs to a different version.
-     */
-    private fun mergeReference(reference: List<LyricsEntry>?, texts: List<String>): List<String>? {
-        if (reference == null) return null
-        val refs = reference.filter { it.text.isNotBlank() }
-        if (refs.isEmpty()) return null
-        val refTokens = refs.map { tokens(it.text) }
-        val used = BooleanArray(refs.size)
-        var matched = 0
-        val out = ArrayList<String>(texts.size)
-        for (text in texts) {
-            if (text.isBlank()) {
-                out += text
-                continue
-            }
-            val mine = tokens(text)
-            var best = -1
-            var bestScore = 0f
-            if (mine.isNotEmpty()) {
-                for (i in refs.indices) {
-                    if (used[i]) continue
-                    val other = refTokens[i]
-                    if (other.isEmpty()) continue
-                    val common = mine.count { it in other }
-                    if (common < 2) continue
-                    val score = common.toFloat() / min(mine.size, other.size)
-                    if (score > bestScore) {
-                        bestScore = score
-                        best = i
-                    }
-                }
-            }
-            if (best >= 0 && bestScore >= ReferenceLineMatch) {
-                used[best] = true
-                matched++
-                out += refs[best].text
-            } else {
-                out += text
-            }
-        }
-        val sung = texts.count { it.isNotBlank() }
-        if (matched < MinLines || matched * 2 < sung) return null
-        return out
     }
 
     // puts corrected words on the heard line's own clock: the same word count keeps the exact heard times, any other
@@ -706,6 +722,29 @@ object AiLyrics {
 
     private fun cleanLineText(raw: String): String = LyricsFinder.tidyText(raw)
 
+    /**
+     * Whether a heard slice should be heard again in the song's own language. Only a slice the model itself was unsure
+     * about is re-heard: a confident answer in another script is a real language change inside a mashup and is kept.
+     */
+    private fun needsSecondHearing(
+        result: SpeechToText.Result,
+        language: String?,
+        expectedScript: String?,
+    ): Boolean {
+        if (language == null || expectedScript == null || result.words.isEmpty()) return false
+        val text = result.words.joinToString(" ") { it.text }
+        if (LyricsFinder.scriptFamily(text) == expectedScript) return false
+        return (result.avgLogprob ?: 0.0) < RetryLogprob
+    }
+
+    /** A shaky answer in a script this song never uses: better a missing slice than Chinese words in a Vietnamese line. */
+    private fun isForeignScript(result: SpeechToText.Result, expectedScript: String?): Boolean {
+        if (expectedScript == null || result.words.isEmpty()) return false
+        val text = result.words.joinToString(" ") { it.text }
+        if (LyricsFinder.scriptFamily(text) == expectedScript) return false
+        return (result.avgLogprob ?: 0.0) < DropForeignLogprob
+    }
+
 
     // whether the lines in hand say the same words as what was heard; tolerant, because a sung line never transcribes identically
     private fun agrees(existing: List<LyricsEntry>, heard: List<HeardWord>): Boolean {
@@ -736,6 +775,8 @@ object AiLyrics {
                 gap > LineGapMs ||
                     length + word.text.length > MaxLyricLineChars ||
                     current.size >= MaxLineWords ||
+                    // a mashup can switch language mid-phrase; a line never mixes two writing systems
+                    LyricsFinder.scriptFamily(word.text) != LyricsFinder.scriptFamily(last.text) ||
                     (last.text.endsSentence() && current.size >= MinLineWords)
                 )
             if (breakLine) {
@@ -1048,8 +1089,8 @@ object AiLyrics {
     )
     private val AttachedPunctuation = setOf(',', '.', ';', ':', '!', '?', '…', ')', ']', '}', '”', '’', '%')
 
-    private const val MinLines = 4
-    private const val MaxLines = 700
+    private const val MinLines = 2
+    private const val MaxLines = 900
     private const val CleanChunk = 60
     private const val MaxCleanChunks = 5
     private const val MaxLineChars = 84
@@ -1058,24 +1099,26 @@ object AiLyrics {
     private const val MissRetryMs = 10 * 60_000L
 
     // listening: the shortest stretch worth keeping, and how the heard words are folded into lines
-    private const val MinHeardWords = 12
+    private const val MinHeardWords = 5
     private const val MinWordMs = 120L
     private const val BoundarySkipMs = 1_200L
     private const val LineGapMs = 650L
     private const val MaxLineWords = 12
     private const val MinLineWords = 4
     private const val MaxLyricLineChars = 46
+    // a slice whose answer was shaky (below this log probability) in the wrong writing system is heard again in the
+    // song's own language; one below the second bar is dropped rather than written into the lyrics
+    private const val RetryLogprob = -0.55
+    private const val DropForeignLogprob = -0.9
     // at most 5% of the words may differ: below that the lyrics in hand are treated as right and nothing is replaced
     private const val AgreeRatio = 0.95f
     private const val GoodEnoughRatio = 0.95f
-    // a reference line is accepted as the same sung line at half matching words; less than half the lines covered
-    // means the reference belongs to another version and is ignored
-    private const val ReferenceLineMatch = 0.5f
     // the repair pass works a block of lines at a time, like the old clean pass, so no answer gets cut off
     private const val RepairChunk = 50
     private const val MaxRepairCalls = 12
-    // the first 3-5 heard lines name the song; 3 lines from another song mark a remix / mashup stretch
+    // the first 3-5 heard lines name the song; 2 lines from another song mark a remix / mashup stretch
     private const val ProbeLines = 5
-    private const val MixSwitchLines = 3
+    private const val MixSwitchLines = 2
+    private const val MaxSegmentLookups = 16
     private const val CanonicalProbeMatch = 0.5f
 }

@@ -144,9 +144,10 @@ object AiLyricsAudio {
     }
 
     /** Longest stretch sent for one song; past this the lyrics are still written for what was heard. */
-    private const val MaxSongUs = 30 * 60 * 1_000_000L
+    private const val MaxSongUs = 45 * 60 * 1_000_000L
     private const val Rate = 16_000
-    // a minute at a time keeps each request small and each temporary slice short lived
-    private const val ChunkMs = 60_000
+    // thirty seconds is whisper's own window, so a language change inside a mashup is detected per window instead of
+    // being dragged to the language of a whole minute
+    private const val ChunkMs = 30_000
     private const val OverlapMs = 2_000
 }

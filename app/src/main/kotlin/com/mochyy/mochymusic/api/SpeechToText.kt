@@ -38,6 +38,11 @@ object SpeechToText {
         val words: List<Word>,
         /** Sentence sized pieces, used when the model does not give word times. */
         val segments: List<Word>,
+        /**
+         * The model's own average log probability for the kept segments, when it reports one. A low value means the
+         * model itself was unsure, which is how a Vietnamese line heard as Chinese can be told apart from real Chinese.
+         */
+        val avgLogprob: Double? = null,
     )
 
     /** A heard slice, or the reason the provider would not hear it, so the page can say what went wrong. */
@@ -381,6 +386,7 @@ object SpeechToText {
         // is unsure about, is dropped before any word from it can become a lyric line
         val keptSegments = ArrayList<Word>()
         val keptRanges = ArrayList<LongRange>()
+        val keptLogprobs = ArrayList<Double>()
         if (segmentArray != null) {
             for (index in 0 until segmentArray.length()) {
                 val item = segmentArray.optJSONObject(index) ?: continue
@@ -390,8 +396,10 @@ object SpeechToText {
                 val end = (seconds(item, "end") * 1_000).toLong().coerceAtLeast(start)
                 keptSegments += Word(text, start, end)
                 if (end > start) keptRanges += start..end
+                if (item.has("avg_logprob")) keptLogprobs += item.optDouble("avg_logprob", 0.0)
             }
         }
+        val confidence = keptLogprobs.takeIf { it.isNotEmpty() }?.average()
         val language = json.optString("language").takeIf { it.isNotBlank() && it != "null" }
         // an answer that was all music or junk is still a successful answer: nothing was sung in this slice, so the
         // caller moves on to the next one instead of counting it as a provider failure
@@ -421,6 +429,7 @@ object SpeechToText {
             language = language,
             words = words.ifEmpty { plain },
             segments = keptSegments,
+            avgLogprob = confidence,
         )
     }
 
