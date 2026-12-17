@@ -823,6 +823,7 @@ object AiLyrics {
     private val AttachedPunctuation = setOf(',', '.', ';', ':', '!', '?', '…', ')', ']', '}', '”', '’', '%')
 
     private const val MinLines = 4
+    private const val MaxLines = 700
     private const val CleanChunk = 60
     private const val MaxCleanChunks = 5
     private const val MaxLineChars = 84
