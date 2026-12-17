@@ -34,8 +34,8 @@ extensions.configure<ApplicationExtension> {
         applicationId = "com.mochy.mochymusic"
         minSdk = 24
         targetSdk = 37
-        versionCode = 94
-        versionName = "10.3.10 build#1334"
+        versionCode = 95
+        versionName = "10.3.11 build#1335"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true

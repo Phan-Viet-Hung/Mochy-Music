@@ -349,22 +349,97 @@ object SpeechToText {
 
     private fun parse(raw: String): Result? {
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-        val words = json.optJSONArray("words").toWords("word")
-        val segments = json.optJSONArray("segments").toWords("text")
+        val segmentArray = json.optJSONArray("segments")
+        val hadSegments = segmentArray != null && segmentArray.length() > 0
+
+        // whisper writes something on music and silence too; a segment that is not really sung, or that the model itself
+        // is unsure about, is dropped before any word from it can become a lyric line
+        val keptSegments = ArrayList<Word>()
+        val keptRanges = ArrayList<LongRange>()
+        if (segmentArray != null) {
+            for (index in 0 until segmentArray.length()) {
+                val item = segmentArray.optJSONObject(index) ?: continue
+                val text = item.optString("text").trim()
+                if (text.isBlank() || !isSungSegment(item, text)) continue
+                val start = (seconds(item, "start") * 1_000).toLong().coerceAtLeast(0L)
+                val end = (seconds(item, "end") * 1_000).toLong().coerceAtLeast(start)
+                keptSegments += Word(text, start, end)
+                if (end > start) keptRanges += start..end
+            }
+        }
+        val language = json.optString("language").takeIf { it.isNotBlank() && it != "null" }
+        // an answer that was all music or junk is still a successful answer: nothing was sung in this slice, so the
+        // caller moves on to the next one instead of counting it as a provider failure
+        if (hadSegments && keptSegments.isEmpty()) return Result(language, emptyList(), emptyList())
+
+        var words = json.optJSONArray("words").toWords("word")
+        if (keptRanges.isNotEmpty()) {
+            // a word outside every kept segment belonged to a dropped one
+            words = words.filter { word ->
+                keptRanges.any { word.startMs in (it.first - 300L)..(it.last + 300L) }
+            }
+        }
+
         val text = json.optString("text").trim()
-        if (words.isEmpty() && segments.isEmpty() && text.isBlank()) return null
+        if (!hadSegments && text.isNotBlank() && isSpokenJunk(text)) return Result(language, emptyList(), emptyList())
+        if (!hadSegments && words.isNotEmpty() && isSpokenJunk(words.joinToString(" ") { it.text })) {
+            return Result(language, emptyList(), emptyList())
+        }
+        if (words.isEmpty() && keptSegments.isEmpty() && text.isBlank()) return Result(language, emptyList(), emptyList())
         // a model that only answered with a wall of text still gives the caller something to time locally
-        val plain = if (words.isEmpty() && segments.isEmpty() && text.isNotBlank()) {
+        val plain = if (words.isEmpty() && keptSegments.isEmpty() && text.isNotBlank()) {
             listOf(Word(text, 0L, 0L))
         } else {
             emptyList()
         }
         return Result(
-            language = json.optString("language").takeIf { it.isNotBlank() && it != "null" },
+            language = language,
             words = words.ifEmpty { plain },
-            segments = segments,
+            segments = keptSegments,
         )
     }
+
+    /**
+     * Whether a whisper segment is worth keeping as a lyric.
+     *
+     * On instrumental stretches and silence whisper does not stay quiet: it repeats phrases it saw in its training data,
+     * which is why a Vietnamese remix can "sing" a request to subscribe to a channel that has nothing to do with the
+     * song. The known phrases are dropped by text, and a segment the model was unsure about is dropped by its own
+     * confidence numbers.
+     */
+    private fun isSungSegment(item: JSONObject, text: String): Boolean {
+        if (isSpokenJunk(text)) return false
+        val noSpeech = item.optDouble("no_speech_prob", -1.0)
+        val logprob = item.optDouble("avg_logprob", 0.0)
+        // both signals together: music often looks like "no speech" on its own, so one is not enough
+        if (noSpeech >= 0.75 && logprob <= -0.5) return false
+        if (item.has("avg_logprob") && logprob <= -1.0) return false
+        if (item.has("compression_ratio") && item.optDouble("compression_ratio", 0.0) >= 2.4) return false
+        return true
+    }
+
+    private fun isSpokenJunk(text: String): Boolean {
+        if (text.isBlank()) return false
+        return SpokenJunk.any { it.containsMatchIn(text) }
+    }
+
+    private val SpokenJunk = listOf(
+        Regex("""hãy\s+subscribe""", RegexOption.IGNORE_CASE),
+        Regex("""subscribe\s+(cho\s+)?kênh""", RegexOption.IGNORE_CASE),
+        Regex("""để\s+không\s+bỏ\s+lỡ""", RegexOption.IGNORE_CASE),
+        Regex("""ghiền\s+mì\s+gõ""", RegexOption.IGNORE_CASE),
+        Regex("""đăng\s+k[ýi]\s+kênh""", RegexOption.IGNORE_CASE),
+        Regex("""bấm\s+chuông""", RegexOption.IGNORE_CASE),
+        Regex("""like\s+và\s+(share|subscribe)""", RegexOption.IGNORE_CASE),
+        Regex("""cảm\s+ơn\s+(các\s+)?bạn\s+đã\s+xem""", RegexOption.IGNORE_CASE),
+        Regex("""hẹn\s+gặp\s+lại""", RegexOption.IGNORE_CASE),
+        Regex("""video\s+tiếp\s+theo""", RegexOption.IGNORE_CASE),
+        Regex("""ủng\s+hộ\s+kênh""", RegexOption.IGNORE_CASE),
+        Regex("""vietsub""", RegexOption.IGNORE_CASE),
+        Regex("""phụ\s+đề\s+(được|bởi)""", RegexOption.IGNORE_CASE),
+        Regex("""subscribe\s+to\s+(my|the|our)\s+channel""", RegexOption.IGNORE_CASE),
+        Regex("""thanks?\s+for\s+watching""", RegexOption.IGNORE_CASE),
+    )
 
     private fun JSONArray?.toWords(key: String): List<Word> {
         val array = this ?: return emptyList()

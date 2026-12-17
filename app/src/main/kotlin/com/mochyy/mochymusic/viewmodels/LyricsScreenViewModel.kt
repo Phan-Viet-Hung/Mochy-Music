@@ -71,7 +71,11 @@ constructor(
                 com.mochyy.mochymusic.lyrics.LyricsUtils.isSyllableSplit(existing.lyrics)
             // lyrics kept from a source the app no longer asks are fetched again from the ones it does
             val retiredSource = existing != null && existing.provider in RetiredProviders
-            if (existing != null && existing.stillStands() && !staleSyllableSplit && !retiredSource) return@launch
+            // word lifted rows written before the stamps had their closing brackets cannot be parsed, so they are
+            // fetched again (and heard again) rather than left on screen as raw markers
+            val brokenAiRichSync = existing != null && existing.provider == AiLyrics.ProviderName &&
+                com.mochyy.mochymusic.lyrics.LyricsUtils.isBrokenRichSync(existing.lyrics)
+            if (existing != null && existing.stillStands() && !staleSyllableSplit && !retiredSource && !brokenAiRichSync) return@launch
 
             val lyricsWithProvider = lyricsHelper.getLyrics(mediaMetadata)
             // nothing was asked: not a "not found" to keep

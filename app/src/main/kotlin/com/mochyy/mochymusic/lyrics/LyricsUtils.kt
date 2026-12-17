@@ -20,6 +20,14 @@ object LyricsUtils {
     private val RICH_SYNC_WORD_REGEX = "<(\\d{1,2}):(\\d{2})\\.(\\d{2,3})>\\s*([^<]+)".toRegex()
     private val RICH_SYNC_TAG_REGEX = "<\\d{1,2}:\\d{2}\\.\\d{2,3}>".toRegex()
 
+    /**
+     * True for the word lifted copy written before the stamps had their closing halves: `[mm:ss.xx<mm:ss.xxword`.
+     * Nothing can parse that, so a row carrying it is fetched again instead of being shown as raw markers.
+     */
+    internal fun isBrokenRichSync(lyrics: String): Boolean =
+        lyrics.contains(Regex("\\[\\d{1,2}:\\d{2}\\.\\d{2,3}<")) &&
+            !lyrics.contains(Regex("\\[\\d{1,2}:\\d{2}\\.\\d{2,3}\\]"))
+
     private val AGENT_REGEX = "\\{agent:([^}]+)\\}".toRegex()
     private val BACKGROUND_REGEX = "^\\{bg\\}".toRegex()
 

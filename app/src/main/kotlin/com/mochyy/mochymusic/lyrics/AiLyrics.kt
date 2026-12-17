@@ -437,12 +437,15 @@ object AiLyrics {
 
     private fun stamp(open: Char, ms: Long): String {
         val at = ms.coerceAtLeast(0L)
-        return "%c%02d:%02d.%02d".format(
+        // a line stamp is [mm:ss.xx], a word stamp is <mm:ss.xx>; the closing half is what lets the parser see them
+        val close = if (open == '[') ']' else '>'
+        return "%c%02d:%02d.%02d%c".format(
             Locale.ROOT,
             open,
             at / 60_000L,
             (at / 1_000L) % 60L,
             (at % 1_000L) / 10L,
+            close,
         )
     }
 
