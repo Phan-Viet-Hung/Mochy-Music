@@ -157,52 +157,32 @@ object SpeechToText {
         }
         val attempts = if (url.host.endsWith(OpenRouterHost)) jsonAttempts + formAttempts else formAttempts + jsonAttempts
         var error: String? = null
-        // a free tier answers 429 or 502 under load: the slice is waited out and sent again instead of being lost
+        var retryAfterMs: Long? = null
+        var waited = 0L
+        // a free tier answers 429 under load, especially on the per-minute window: wait the reset out instead of
+        // losing the slice (and never let the caller save a partial lyric from the slices heard before it)
         var round = 0
-        while (round < 3) {
+        while (round < MaxTranscribeRounds) {
+            retryAfterMs = null
             for (requestBody in attempts) {
                 val reply = post(url.toString(), apiKey, requestBody, bearer = true)
                 if (reply.body == null) {
                     error = reply.error ?: error
+                    retryAfterMs = reply.retryAfterMs
                     // another request shape cannot fix a rate limit or a rejected key, so stop wasting calls
-                    if (isBusy(reply.error) || isRejected(reply.error)) break
+                    if (isBusyError(reply.error) || isPermanentProviderError(reply.error)) break
                     continue
                 }
                 parse(reply.body)?.let { return@withContext Outcome(it, null) }
                 error = "unreadable answer"
             }
-            if (round >= 2 || !isBusy(error) || isThrottled(error)) break
-            delay(2_000L shl round)
+            val wait = transcribeRetryDelayMs(error, retryAfterMs, round) ?: break
+            if (waited + wait > MaxTranscribeTotalWaitMs) break
+            delay(wait)
+            waited += wait
             round++
         }
         Outcome(null, error ?: "no answer")
-    }
-
-    // the provider was busy (rate limit or a service fault), not refusing the request itself
-    private fun isBusy(error: String?): Boolean {
-        val text = error.orEmpty().lowercase(java.util.Locale.ROOT)
-        return text.contains("429") || text.contains("rate") || text.contains("quota") ||
-            text.contains("exhaust") || text.contains("http 5") || text.contains("500") ||
-            text.contains("502") || text.contains("503") || text.contains("504") ||
-            text.contains("timeout") || text.contains("timed out") || text.contains("network") ||
-            text.contains("connection") || text.contains("overload") || text.contains("server error") ||
-            text.contains("service unavailable") || text.contains("bad gateway") || text.contains("try again")
-    }
-
-    // a rate limit or used up daily quota will not clear in the next few seconds; report it instead of asking again
-    private fun isThrottled(error: String?): Boolean {
-        val text = error.orEmpty().lowercase(java.util.Locale.ROOT)
-        return text.contains("rate limit") || text.contains("rate_limit") || text.contains("429") ||
-            text.contains("quota") || text.contains("requests per day") || text.contains("rpd")
-    }
-
-    // the provider refused the key or model itself: retrying or another shape would fail the same way
-    private fun isRejected(error: String?): Boolean {
-        val text = error.orEmpty().lowercase(java.util.Locale.ROOT)
-        return text.contains("401") || text.contains("403") || text.contains("404") ||
-            text.contains("invalid api key") || text.contains("api key not valid") ||
-            text.contains("model_not_found") || text.contains("model not found") ||
-            text.contains("permission") || text.contains("blocked")
     }
 
     private fun body(
@@ -276,26 +256,32 @@ object SpeechToText {
 
         // the structured flag is dropped on the retry: a model that rejects responseMimeType still hears the audio
         var error: String? = null
+        var retryAfterMs: Long? = null
+        var waited = 0L
         var round = 0
-        while (round < 3) {
+        while (round < MaxTranscribeRounds) {
+            retryAfterMs = null
             for (structured in listOf(true, false)) {
                 val reply = post(url, apiKey, geminiBody(encoded, instruction, structured), bearer = false)
                 if (reply.body == null) {
                     error = reply.error ?: error
-                    if (isBusy(reply.error) || isRejected(reply.error)) break
+                    retryAfterMs = reply.retryAfterMs
+                    if (isBusyError(reply.error) || isPermanentProviderError(reply.error)) break
                     continue
                 }
                 val answer = geminiAnswer(reply.body)
                 if (answer.second != null) {
                     error = answer.second
-                    if (isBusy(answer.second) || isRejected(answer.second)) break
+                    if (isBusyError(answer.second) || isPermanentProviderError(answer.second)) break
                     continue
                 }
                 answer.first?.let { parseGemini(it) }?.let { return Outcome(it, null) }
                 error = "unreadable answer"
             }
-            if (round >= 2 || !isBusy(error) || isThrottled(error)) break
-            delay(2_000L shl round)
+            val wait = transcribeRetryDelayMs(error, retryAfterMs, round) ?: break
+            if (waited + wait > MaxTranscribeTotalWaitMs) break
+            delay(wait)
+            waited += wait
             round++
         }
         return Outcome(null, error ?: "no answer")
@@ -381,7 +367,7 @@ object SpeechToText {
         return withoutFence.substring(start, end + 1)
     }
 
-    private class Reply(val body: String?, val error: String?)
+    private class Reply(val body: String?, val error: String?, val retryAfterMs: Long? = null)
 
     // a cancellable request: stopping the listener by hand aborts the call itself instead of waiting out the timeout
     private suspend fun post(url: String, apiKey: String, body: RequestBody, bearer: Boolean): Reply =
@@ -404,7 +390,7 @@ object SpeechToText {
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     Log.w("SpeechToText", "Transcription failed", e)
-                    if (cont.isActive) cont.resume(Reply(null, e.message?.take(120) ?: "network error"))
+                    if (cont.isActive) cont.resume(Reply(null, e.message?.take(160) ?: "network error"))
                 }
 
                 override fun onResponse(call: Call, response: Response) {
@@ -413,23 +399,32 @@ object SpeechToText {
                             val text = r.body?.string().orEmpty()
                             if (!r.isSuccessful) {
                                 Log.w("SpeechToText", "Transcription failed: ${r.code} ${text.take(300)}")
+                                val code = r.code
                                 val reason = runCatching { JSONObject(text) }
                                     .getOrNull()
                                     ?.optJSONObject("error")
                                     ?.optString("message")
                                     ?.takeIf { it.isNotBlank() }
-                                Reply(null, reason?.take(120) ?: "HTTP ${r.code}")
+                                val retryAfter = parseRetryAfterMs(r.header("retry-after"))
+                                // keep the HTTP status: the helpers tell a 429/5xx busy provider from a 401/404 refusal
+                                // by it, and the page shows a concrete reason when the quota is spent
+                                val detail = reason?.take(220) ?: text.take(160).takeIf { it.isNotBlank() }
+                                Reply(
+                                    body = null,
+                                    error = if (detail != null) "HTTP $code: $detail" else "HTTP $code",
+                                    retryAfterMs = retryAfter,
+                                )
                             } else {
                                 Reply(text, null)
                             }
                         }
-                    }.getOrElse { Reply(null, it.message?.take(120) ?: "network error") }
+                    }.getOrElse { Reply(null, it.message?.take(160) ?: "network error") }
                     if (cont.isActive) cont.resume(reply)
                 }
             })
         }
 
-    private fun parse(raw: String): Result? {
+    internal fun parse(raw: String): Result? {
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val segmentArray = json.optJSONArray("segments")
         val hadSegments = segmentArray != null && segmentArray.length() > 0
@@ -452,7 +447,9 @@ object SpeechToText {
             }
         }
         val confidence = keptLogprobs.takeIf { it.isNotEmpty() }?.average()
-        val language = json.optString("language").takeIf { it.isNotBlank() && it != "null" }
+        // whisper style APIs report full language names ("vietnamese", "english") as well as codes ("vi"); the
+        // caller checks both, so keep one normalized code or the Vietnamese re-hearing fires on every slice
+        val language = normalizeLanguageCode(json.optString("language"))
         // an answer that was all music or junk is still a successful answer: nothing was sung in this slice, so the
         // caller moves on to the next one instead of counting it as a provider failure
         val segmentsTotal = segmentArray?.length() ?: 0
@@ -461,6 +458,15 @@ object SpeechToText {
         }
 
         var words = json.optJSONArray("words").toWords("word")
+        if (words.isEmpty() && segmentArray != null) {
+            // some providers put the word timings inside each segment instead of the top level
+            val nested = ArrayList<Word>()
+            for (index in 0 until segmentArray.length()) {
+                val item = segmentArray.optJSONObject(index) ?: continue
+                nested += item.optJSONArray("words").toWords("word")
+            }
+            if (nested.isNotEmpty()) words = nested
+        }
         if (keptRanges.isNotEmpty()) {
             // a word outside every kept segment belonged to a dropped one
             words = words.filter { word ->
@@ -572,4 +578,117 @@ object SpeechToText {
 
     private const val OpenRouterHost = "openrouter.ai"
     private const val GeminiHost = "generativelanguage.googleapis.com"
+}
+
+
+// ISO-639-1 codes for the full language names whisper style endpoints return ("vietnamese", "english", ...) and the
+// codes themselves; region suffixes are dropped so "vi-VN" and "Vietnamese" both become "vi".
+internal fun normalizeLanguageCode(raw: String?): String? {
+    val text = raw?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { it.isNotBlank() && it != "null" } ?: return null
+    val base = text.substringBefore('-').substringBefore('_').trim()
+    if (base.length == 2 || base.length == 3) return base
+    return LanguageNameCodes[base] ?: base
+}
+
+private val LanguageNameCodes = mapOf(
+    "vietnamese" to "vi", "tiếng việt" to "vi", "viet" to "vi",
+    "english" to "en", "chinese" to "zh", "mandarin" to "zh", "cantonese" to "yue",
+    "japanese" to "ja", "korean" to "ko", "french" to "fr", "spanish" to "es",
+    "portuguese" to "pt", "german" to "de", "italian" to "it", "russian" to "ru",
+    "thai" to "th", "indonesian" to "id", "malay" to "ms", "tagalog" to "tl",
+    "filipino" to "tl", "turkish" to "tr", "arabic" to "ar", "hindi" to "hi",
+    "dutch" to "nl", "polish" to "pl", "ukrainian" to "uk", "swedish" to "sv",
+)
+
+internal const val MaxTranscribeRounds = 5
+internal const val MaxTranscribeWaitMs = 90_000L
+internal const val MaxTranscribeTotalWaitMs = 120_000L
+
+// retry-after is sent by Groq as seconds on 429; accept a numeric value or an HTTP date as well
+internal fun parseRetryAfterMs(value: String?, nowMs: Long = System.currentTimeMillis()): Long? {
+    val text = value?.trim().orEmpty()
+    if (text.isEmpty()) return null
+    text.toLongOrNull()?.let { seconds -> if (seconds >= 0) return seconds * 1_000L }
+    text.toDoubleOrNull()?.let { seconds -> if (seconds >= 0) return (seconds * 1_000).toLong() }
+    return runCatching {
+        val fmt = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)
+        fmt.timeZone = java.util.TimeZone.getTimeZone("GMT")
+        val at = fmt.parse(text)?.time ?: return@runCatching null
+        (at - nowMs).coerceAtLeast(0L)
+    }.getOrNull()
+}
+
+private val TryAgainDuration = Regex(
+    """try again in\s+(\d+(?:\.\d+)?\s*(?:ms|h|m|s)(?:\s*\d+(?:\.\d+)?\s*(?:ms|h|m|s))*)""",
+    RegexOption.IGNORE_CASE,
+)
+private val TryAgainPart = Regex("""(\d+(?:\.\d+)?)\s*(ms|h|m|s)""", RegexOption.IGNORE_CASE)
+
+// Groq's 429 body says e.g. "Please try again in 6.5s", "in 1m2.5s" or "in 500ms"
+internal fun parseTryAgainMs(error: String?): Long? {
+    val match = TryAgainDuration.find(error.orEmpty()) ?: return null
+    val token = match.groupValues[1]
+    var total = 0.0
+    var found = false
+    for (part in TryAgainPart.findAll(token)) {
+        val amount = part.groupValues[1].toDoubleOrNull() ?: continue
+        val factor = when (part.groupValues[2].lowercase(java.util.Locale.ROOT)) {
+            "h" -> 3_600_000.0
+            "m" -> 60_000.0
+            "s" -> 1_000.0
+            "ms" -> 1.0
+            else -> 0.0
+        }
+        if (factor > 0) {
+            total += amount * factor
+            found = true
+        }
+    }
+    return if (found) total.toLong().takeIf { it > 0 } else null
+}
+
+// only the status prefix built by post counts: a token count such as "Requested 401" inside a 429 body is not a 401
+private val HttpBusyCode = Regex("""\bhttp\s+(?:429|5\d\d)\b""")
+private val HttpRefusalCode = Regex("""\bhttp\s+(?:401|403|404)\b""")
+private val QuotaAbbreviations = Regex("""\b(?:tpd|rpd|ash|asd)\b""")
+
+// the provider was busy (rate limit or a service fault), not refusing the request itself
+internal fun isBusyError(error: String?): Boolean {
+    val text = error.orEmpty().lowercase(java.util.Locale.ROOT)
+    return HttpBusyCode.containsMatchIn(text) || text.contains("rate") || text.contains("quota") ||
+        text.contains("exhaust") || text.contains("timeout") || text.contains("timed out") ||
+        text.contains("network") || text.contains("connection") || text.contains("overload") ||
+        text.contains("server error") || text.contains("service unavailable") ||
+        text.contains("bad gateway") || text.contains("try again")
+}
+
+// the provider refused the key or model itself: retrying or another shape would fail the same way
+internal fun isPermanentProviderError(error: String?): Boolean {
+    val text = error.orEmpty().lowercase(java.util.Locale.ROOT)
+    return HttpRefusalCode.containsMatchIn(text) || text.contains("invalid api key") ||
+        text.contains("api key not valid") || text.contains("incorrect api key") ||
+        text.contains("model_not_found") || text.contains("model not found") ||
+        text.contains("does not exist") || text.contains("permission") || text.contains("blocked")
+}
+
+// a per-day request/token cap or per-hour audio cap does not clear in the few seconds a slice can wait for; the
+// listener must report it instead of spinning and saving the few slices heard before the cap
+internal fun isLongQuotaError(error: String?): Boolean {
+    val text = error.orEmpty().lowercase(java.util.Locale.ROOT)
+    return text.contains("per day") || text.contains("per hour") || text.contains("daily") ||
+        QuotaAbbreviations.containsMatchIn(text) || text.contains("audio seconds") ||
+        text.contains("billing") || text.contains("insufficient_quota") ||
+        text.contains("exceeded your current quota") || text.contains("quota exceeded") ||
+        text.contains("quota exhausted") || text.contains("exhausted your")
+}
+
+/** How long to wait before sending a failed transcription slice again, or null when waiting cannot fix it. */
+internal fun transcribeRetryDelayMs(error: String?, retryAfterMs: Long?, round: Int): Long? {
+    if (error.isNullOrBlank()) return null
+    if (isPermanentProviderError(error) || isLongQuotaError(error)) return null
+    if (!isBusyError(error)) return null
+    val suggested = retryAfterMs?.takeIf { it > 0 } ?: parseTryAgainMs(error)
+    val backoff = (1_500L shl round.coerceIn(0, 5)).coerceAtMost(30_000L)
+    val wait = (suggested ?: backoff).coerceAtLeast(250L)
+    return wait.takeIf { it <= MaxTranscribeWaitMs }
 }

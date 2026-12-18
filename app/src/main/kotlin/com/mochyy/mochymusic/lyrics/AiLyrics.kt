@@ -29,7 +29,6 @@ import com.mochyy.mochymusic.utils.dataStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -430,11 +429,12 @@ object AiLyrics {
         reporter.event(ListenStatus.Event(ListenStatus.Event.Kind.Audio, count = chunks.size))
 
         val heard = ArrayList<HeardWord>()
-        var failed = 0
+        var completedSlices = 0
         var heardSlices = 0
         var totalSegments = 0
         var keptSegments = 0
-        var lastError: String? = null
+        var providerError: String? = null
+        var errorSlice = -1
         try {
             for ((index, chunk) in chunks.withIndex()) {
                 currentCoroutineContext().ensureActive()
@@ -448,8 +448,12 @@ object AiLyrics {
                     )
                 }
                 val bytes = runCatching { chunk.file.readBytes() }.getOrNull()
-                if (bytes == null) lastError = "không đọc được tệp đoạn nhạc"
-                var outcome = if (bytes == null) null else SpeechToText.transcribeOutcome(
+                if (bytes == null) {
+                    providerError = "không đọc được tệp đoạn nhạc"
+                    errorSlice = index
+                    break
+                }
+                var outcome = SpeechToText.transcribeOutcome(
                     audio = bytes,
                     format = "wav",
                     endpoint = endpoint,
@@ -459,8 +463,8 @@ object AiLyrics {
                 var result = outcome?.result
                 // a slice answered in a script this song cannot be in (or in another language while the song's own
                 // name is clearly Vietnamese) is heard again in Vietnamese; the better answer is kept
-                if (bytes != null && result != null &&
-                    needsSecondHearing(result, vietnameseSong, metadataLatin, expectedScript)
+                if (result != null &&
+                    AiLyricsListenPolicy.needsSecondHearing(result, vietnameseSong, metadataLatin, expectedScript)
                 ) {
                     val retry = SpeechToText.transcribeOutcome(
                         audio = bytes,
@@ -471,29 +475,37 @@ object AiLyrics {
                         language = "vi",
                     )
                     val retryResult = retry?.result
-                    if (retryResult != null && answerText(retryResult).isNotBlank()) {
-                        val picked = pickHearing(result, retryResult, vietnameseSong)
+                    if (retryResult != null && AiLyricsListenPolicy.answerText(retryResult).isNotBlank()) {
+                        val picked = AiLyricsListenPolicy.pickHearing(result, retryResult, vietnameseSong)
                         result = picked
                         outcome = if (picked === retryResult) retry else outcome
                     }
                 }
                 // the model was unsure and still answered in a script this song never uses: writing it would put
                 // Chinese or Russian words into a Vietnamese line, so the slice is dropped instead
-                val unusable = result != null && isForeignScript(result, expectedScript)
+                val unusable = result != null && AiLyricsListenPolicy.isForeignScript(result, expectedScript)
                 val answeredSegments = result?.segmentsTotal ?: 0
                 if (unusable) result = null
                 if (result == null) {
                     totalSegments += answeredSegments
                     if (!unusable) {
-                        outcome?.error?.let { lastError = it }
-                        // a provider that cannot hear at all would fail every slice, so a few in a row end the
-                        // listening and the captions take over; one failure on its own is a retry with the next slice
-                        if (++failed >= 4 || isFatalError(lastError)) break
-                        delay(600L * failed)
+                        // the provider failed after its own wait/retry: stop instead of committing a truncated song
+                        // from the slices heard before the error (a spent quota or refused key used to leave 5-15 lines)
+                        providerError = outcome?.error?.takeIf { it.isNotBlank() } ?: "không có kết quả nhận dạng"
+                        errorSlice = index
+                        break
+                    }
+                    completedSlices += 1
+                    reporter.update {
+                        it.copy(
+                            heardSlices = heardSlices,
+                            totalSlices = chunks.size,
+                            heardWords = heard.size,
+                        )
                     }
                     continue
                 }
-                failed = 0
+                completedSlices += 1
                 heardSlices += 1
                 totalSegments += result.segmentsTotal
                 keptSegments += result.segments.size
@@ -531,15 +543,20 @@ object AiLyrics {
             runCatching { dir.deleteRecursively() }
         }
 
-        if (heard.size < MinHeardWords) {
+        // every slice has to be answered before a lyric is written: a slice that failed mid-song would otherwise
+        // save only the first few chunks as if they were the whole recording
+        if (!AiLyricsListenPolicy.canWriteLyrics(chunks.size, completedSlices, heard.size, MinHeardWords)) {
             val detail = buildString {
-                append("nghe $heardSlices/${chunks.size} đoạn")
+                append("nghe $completedSlices/${chunks.size} đoạn")
                 if (totalSegments > 0) append(", giữ $keptSegments/$totalSegments câu")
                 append(", ${heard.size} từ")
-                lastError?.takeIf { it.isNotBlank() }?.let { append("; $it") }
+                if (providerError != null) {
+                    if (errorSlice >= 0) append("; lỗi ở đoạn ${errorSlice + 1}/${chunks.size}")
+                    append(": $providerError")
+                }
             }
-            if (heardSlices == 0 && lastError != null) {
-                fail(mediaMetadata.id, Failure.Reason.ProviderError, lastError)
+            if (providerError != null || completedSlices != chunks.size) {
+                fail(mediaMetadata.id, Failure.Reason.ProviderError, detail)
             } else {
                 fail(mediaMetadata.id, Failure.Reason.NothingHeard, detail)
             }
@@ -699,16 +716,27 @@ object AiLyrics {
             lookups++
             identifiedFromLines += scan
             val previous = current
-            if (nextSong != null && (previous == null || !sameSong(nextSong, previous))) {
-                val known = segments.indexOfLast { it.fromLine == scan }
-                if (known >= 0) segments[known] = SongSegment(scan, nextSong) else segments += SongSegment(scan, nextSong)
-                current = nextSong
+            if (nextSong != null) {
+                if (previous == null || !sameSong(nextSong, previous)) {
+                    val known = segments.indexOfLast { it.fromLine == scan }
+                    if (known >= 0) segments[known] = SongSegment(scan, nextSong) else segments += SongSegment(scan, nextSong)
+                    current = nextSong
+                    continue
+                }
+                // the lookup still names the song being aligned: leave this stretch under it
+                scan = runEnd
                 continue
             }
             // no original found for these lines: keep them as heard words instead of forcing the previous song's
-            // words on them, then keep scanning for a later stretch that can be identified
-            if (segments.none { it.fromLine == scan } && (segments.lastOrNull()?.song != null || segments.isEmpty())) {
+            // words on them, then resume the previous song once its matching lines come back
+            val known = segments.indexOfLast { it.fromLine == scan }
+            if (known >= 0) {
+                if (segments[known].song != null) segments[known] = SongSegment(scan, null)
+            } else if (previous != null || segments.isEmpty()) {
                 segments += SongSegment(scan, null)
+            }
+            if (previous != null && runEnd < lines.size && segments.none { it.fromLine == runEnd }) {
+                segments += SongSegment(runEnd, previous)
             }
             scan = runEnd
         }
@@ -755,7 +783,7 @@ object AiLyrics {
             }
             reporter.event(ListenStatus.Event(ListenStatus.Event.Kind.LookupTitle, title = title, artist = artist))
             val byTitle = LyricsFinder.searchByTitle(title, artist, mediaMetadata.duration)
-            byTitle.firstOrNull { LyricsFinder.titleMatches(it, title) && it.lines.size >= 2 }?.let { song ->
+            LyricsFinder.chooseTitleCandidate(byTitle, title, usable)?.let { song ->
                 reporter.found(song, ListenStatus.Source.Lrclib)
                 return song
             }
@@ -871,19 +899,49 @@ object AiLyrics {
                         searchArtist = song.artist.trim().takeIf { value -> value.isNotBlank() } ?: it.searchArtist,
                     )
                 }
-                val aligned = LyricsFinder.alignSection(song, slice)
-                if (aligned != null && aligned.isNotEmpty()) {
-                    out += aligned
-                    reporter.event(
-                        ListenStatus.Event(
-                            kind = ListenStatus.Event.Kind.Align,
-                            title = song.title,
-                            artist = song.artist,
-                            count = aligned.size,
-                        ),
-                    )
-                    reportProgress(end, ListenStatus.Phase.Writing)
-                    continue
+                val alignment = LyricsFinder.alignSectionDetailed(song, slice)
+                if (alignment != null && alignment.lines.isNotEmpty()) {
+                    val cleaned = slice.map { cleanLineText(it.text) }
+                    val uncovered = LyricsAssembly.uncoveredIndices(slice, alignment.coveredHeardLines)
+                    val repairedUncovered = if (uncovered.isEmpty()) {
+                        null
+                    } else {
+                        repairWithAi(
+                            context = context,
+                            preferences = preferences,
+                            mediaMetadata = mediaMetadata,
+                            heardTexts = uncovered.map { cleaned[it] },
+                            allowSearch = true,
+                            onProgress = { done, count ->
+                                val doneInSlice = if (count <= 0) slice.size else slice.size * done / count
+                                reportProgress(start + doneInSlice.coerceIn(0, slice.size), ListenStatus.Phase.Repairing)
+                            },
+                        )
+                    }
+                    val merged = if (uncovered.isEmpty()) {
+                        alignment.lines
+                    } else {
+                        LyricsAssembly.merge(
+                            heard = slice,
+                            aligned = alignment.lines,
+                            coveredHeardLines = alignment.coveredHeardLines,
+                            cleanedHeardTexts = cleaned,
+                            repairedUncovered = repairedUncovered,
+                        )
+                    }
+                    if (merged.isNotEmpty()) {
+                        out += merged
+                        reporter.event(
+                            ListenStatus.Event(
+                                kind = ListenStatus.Event.Kind.Align,
+                                title = song.title,
+                                artist = song.artist,
+                                count = alignment.lines.size,
+                            ),
+                        )
+                        reportProgress(end, ListenStatus.Phase.Writing)
+                        continue
+                    }
                 }
             }
             val texts = slice.map { cleanLineText(it.text) }
@@ -1005,109 +1063,6 @@ object AiLyrics {
     }
 
     private fun cleanLineText(raw: String): String = LyricsFinder.tidyText(raw)
-
-    /** The words a transcriber answer carries, whether it gave word times or only sentence sized pieces. */
-    private fun answerText(result: SpeechToText.Result): String = buildString {
-        if (result.words.isNotEmpty()) {
-            result.words.forEach { append(it.text).append(' ') }
-        } else {
-            result.segments.forEach { append(it.text).append(' ') }
-        }
-    }.trim()
-
-    private fun languageOf(result: SpeechToText.Result): String? =
-        result.language?.lowercase(Locale.ROOT)?.substringBefore('-')?.takeIf { it.isNotBlank() && it != "null" }
-
-    private fun confidence(result: SpeechToText.Result): Double = result.avgLogprob ?: 0.0
-
-    /**
-     * Whether a heard slice should be heard again in Vietnamese. A Vietnamese-named song answered in another script
-     * or labelled as another language is always re-heard in Vietnamese and the better reading is chosen; another
-     * Latin-titled song is re-heard only when the model was unsure of a non-Latin or non-Vietnamese Latin answer.
-     * A confident foreign answer is a real language change inside a mashup and is kept.
-     */
-    private fun needsSecondHearing(
-        result: SpeechToText.Result,
-        vietnameseSong: Boolean,
-        metadataLatin: Boolean,
-        expectedScript: String?,
-    ): Boolean {
-        val text = answerText(result)
-        if (text.isBlank()) return false
-        val script = LyricsFinder.scriptFamily(text)
-        val language = languageOf(result)
-        val sure = confidence(result)
-        if (vietnameseSong) {
-            if (script != "latin") return true
-            // a Vietnamese-named song that came back labelled as another language is checked in Vietnamese too; the
-            // confidence picker keeps the first reading for a genuinely foreign verse in a mashup
-            if (language != null && language != "vi") return true
-            return false
-        }
-        if (expectedScript != null && script != expectedScript) return sure < RetryLogprob
-        if (metadataLatin && script != "latin") return sure < -0.35
-        // a Latin title with a Latin answer the model itself is unsure of could still be Vietnamese singing heard
-        // as English or French; a confident Latin answer is kept as it is
-        if (metadataLatin && script == "latin" && language != null && language != "vi") return sure < RetryLogprob
-        return false
-    }
-
-    /**
-     * Chooses between the auto-detected reading and the Vietnamese one. A forced wrong language lowers whisper's
-     * own confidence, so the reading the model was surer of wins, and a Vietnamese answer is preferred when the song's
-     * own name says Vietnamese and the two readings are close.
-     */
-    private fun pickHearing(
-        first: SpeechToText.Result,
-        retry: SpeechToText.Result,
-        vietnameseSong: Boolean,
-    ): SpeechToText.Result {
-        val firstText = answerText(first)
-        val retryText = answerText(retry)
-        val firstLatin = LyricsFinder.scriptFamily(firstText) == "latin"
-        val retryLatin = LyricsFinder.scriptFamily(retryText) == "latin"
-        // the retry was asked in Vietnamese; an answer in yet another script means the request did not take
-        if (!retryLatin && firstLatin) return first
-        val firstVi = lyricsAreVietnamese(first, firstText)
-        val retryVi = lyricsAreVietnamese(retry, retryText)
-        if (vietnameseSong) {
-            // a forced Vietnamese reading must be at least as confident as the first one to win, otherwise the
-            // first was a real foreign verse inside a Vietnamese song; a provider that reports no confidence
-            // cannot say which reading is better, so the Vietnamese one is preferred for a Vietnamese song
-            if (retryVi && !firstVi) {
-                val comparable = first.avgLogprob != null && retry.avgLogprob != null
-                return if (!comparable || confidence(retry) > confidence(first)) retry else first
-            }
-            if (firstVi && !retryVi) return first
-        }
-        if (retryLatin && !firstLatin && confidence(retry) >= confidence(first) - 0.15) return retry
-        return if (confidence(retry) > confidence(first) + 0.1) retry else first
-    }
-
-    private fun lyricsAreVietnamese(result: SpeechToText.Result, text: String): Boolean =
-        languageOf(result) == "vi" || LyricsFinder.looksVietnamese(text)
-
-    /** A confident answer in a script this song never uses: better a missing slice than wrong-script words in a line. */
-    private fun isForeignScript(result: SpeechToText.Result, expectedScript: String?): Boolean {
-        if (expectedScript == null) return false
-        val text = answerText(result)
-        if (text.isBlank()) return false
-        if (LyricsFinder.scriptFamily(text) == expectedScript) return false
-        return confidence(result) < DropForeignLogprob
-    }
-
-    /** An error no retry can fix: a rejected key, an unknown model or a spent daily quota would fail every slice. */
-    private fun isFatalError(error: String?): Boolean {
-        val text = error?.lowercase(Locale.ROOT) ?: return false
-        return text.contains("401") || text.contains("403") || text.contains("404") ||
-            text.contains("invalid api key") || text.contains("api key not valid") ||
-            text.contains("model_not_found") || text.contains("model not found") ||
-            text.contains("permission") || text.contains("blocked") ||
-            text.contains("requests per day") || text.contains("rpd") ||
-            text.contains("rate limit") || text.contains("rate_limit") || text.contains("429") ||
-            text.contains("quota")
-    }
-
 
     // whether the lines in hand say the same words as what was heard; tolerant, because a sung line never transcribes identically
     private fun agrees(existing: List<LyricsEntry>, heard: List<HeardWord>): Boolean {
@@ -1643,10 +1598,6 @@ object AiLyrics {
     private const val MaxLineWords = 12
     private const val MinLineWords = 4
     private const val MaxLyricLineChars = 46
-    // a slice whose answer was shaky (below this log probability) in the wrong writing system is heard again in the
-    // song's own language; one below the second bar is dropped rather than written into the lyrics
-    private const val RetryLogprob = -0.55
-    private const val DropForeignLogprob = -0.9
     // at most 5% of the words may differ: below that the lyrics in hand are treated as right and nothing is replaced
     private const val AgreeRatio = 0.95f
     private const val GoodEnoughRatio = 0.95f

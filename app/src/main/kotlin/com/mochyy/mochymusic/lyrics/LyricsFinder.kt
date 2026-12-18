@@ -366,9 +366,9 @@ internal object LyricsFinder {
     }
 
     /** Whether one heard line belongs to the canonical song (it matches some official line closely). */
-    fun matchesSongLine(heard: String, song: CanonicalSong): Boolean {
+    fun matchesSongLine(heard: String, song: CanonicalSong, threshold: Float = MixMatchThreshold): Boolean {
         if (normTokens(heard).size < 2) return false
-        return song.lines.any { lineScore(heard, it) >= MixMatchThreshold }
+        return song.lines.any { lineScore(heard, it) >= threshold }
     }
 
     /** How many probe lines find a matching official line in [song]. */
@@ -385,6 +385,19 @@ internal object LyricsFinder {
         val usable = probes.filter { normTokens(it).size >= 2 }
         if (usable.isEmpty()) return 0f
         return probeMatches(song, probes).toFloat() / usable.size
+    }
+
+    /**
+     * The official song whose cleaned title matches the library title, provided what was heard really contains at
+     * least one of its lines. A title alone can name several recordings or a version with different words; picking
+     * the exact-title candidate with the best probe score keeps the title signal without forcing unrelated lyrics
+     * onto a recording whose words never match it.
+     */
+    fun chooseTitleCandidate(candidates: List<CanonicalSong>, title: String, probes: List<String>): CanonicalSong? {
+        val exact = candidates.filter { titleMatches(it, title) && it.lines.size >= 2 }
+        if (exact.isEmpty()) return null
+        val best = exact.maxByOrNull { probeScore(it, probes) } ?: return null
+        return best.takeIf { probeMatches(best, probes) >= 1 }
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -678,7 +691,13 @@ internal object LyricsFinder {
      * line breaks instead of leaving raw transcription rows between them. A line is used only when enough of its words
      * were actually heard, so a version that cuts a verse does not get that verse invented.
      */
-    fun alignSection(song: CanonicalSong, heard: List<HeardLine>): List<List<HeardWord>>? {
+    fun alignSection(song: CanonicalSong, heard: List<HeardLine>): List<List<HeardWord>>? =
+        alignSectionDetailed(song, heard)?.lines
+
+    /** Official lines aligned to the recording, plus which heard lines those official lines replaced. */
+    class Alignment(val lines: List<List<HeardWord>>, val coveredHeardLines: Set<Int>)
+
+    fun alignSectionDetailed(song: CanonicalSong, heard: List<HeardLine>): Alignment? {
         val canon = song.lines
         if (heard.isEmpty() || canon.isEmpty()) return null
 
@@ -911,7 +930,6 @@ internal object LyricsFinder {
         }
         val matchedHeard = matchedHeardLines.count { it }
         if (matchedHeard < minOf(2, heard.size)) return null
-        if (heard.size >= 5 && matchedHeard * 10 < heard.size * 3) return null
 
         // a line needs a few real anchors, not one shared word, so a stray common word cannot add a whole line
         val anchored = BooleanArray(canon.size)
@@ -954,7 +972,11 @@ internal object LyricsFinder {
                 if (missing.isNotEmpty() && previousEnd != null && nextStart != null) {
                     val needed = missing.sumOf { (lineTo[it] - lineFrom[it]) * 220L + 200L }
                     val gap = nextStart - previousEnd
-                    if (gap > 0 && gap >= needed * 55L / 100L) {
+                    // a gap filled with other heard words is another verse / song of a remix, not a verse the
+                    // transcriber missed; injecting the official lines there would replace what was really sung
+                    val heardInGap = heardWords.count { it.word.startMs >= previousEnd && it.word.startMs < nextStart }
+                    val gapIsSung = heardInGap >= 2
+                    if (gap > 0 && gap >= needed * 55L / 100L && !gapIsSung) {
                         for (index in missing) included[index] = true
                     }
                 }
@@ -1027,22 +1049,85 @@ internal object LyricsFinder {
             fill(lastAnchor + 1, items.size, ends[lastAnchor], ends[lastAnchor] + span)
         }
 
+        val matchedPerHeardLine = IntArray(heard.size)
+        for (item in items) {
+            val anchor = item.heard ?: continue
+            matchedPerHeardLine[anchor.line]++
+        }
+
         val out = ArrayList<List<HeardWord>>()
+        val lineSpans = ArrayList<LongRange>()
+        val anchorSpans = ArrayList<LongRange?>()
         var currentLine = -1
         var current = ArrayList<HeardWord>()
+        var lineStart = Long.MAX_VALUE
+        var lineEnd = Long.MIN_VALUE
+        var anchorStart = Long.MAX_VALUE
+        var anchorEnd = Long.MIN_VALUE
+        var hasAnchor = false
+        fun flushOut() {
+            if (current.isEmpty()) return
+            out += current
+            lineSpans += lineStart..lineEnd
+            anchorSpans += if (hasAnchor) anchorStart..anchorEnd else null
+            current = ArrayList()
+            lineStart = Long.MAX_VALUE
+            lineEnd = Long.MIN_VALUE
+            anchorStart = Long.MAX_VALUE
+            anchorEnd = Long.MIN_VALUE
+            hasAnchor = false
+        }
         for (index in items.indices) {
             val item = items[index]
             if (item.line != currentLine) {
-                if (current.isNotEmpty()) out += current
-                current = ArrayList()
+                if (current.isNotEmpty()) flushOut()
                 currentLine = item.line
             }
             val start = starts[index].coerceAtLeast(0L)
             val end = maxOf(ends[index], start + MinWordMs)
             current += HeardWord(item.text, start, end)
+            if (start < lineStart) lineStart = start
+            if (end > lineEnd) lineEnd = end
+            if (item.heard != null) {
+                hasAnchor = true
+                if (start < anchorStart) anchorStart = start
+                if (end > anchorEnd) anchorEnd = end
+            }
         }
-        if (current.isNotEmpty()) out += current
-        return refineTiming(out).takeIf { it.isNotEmpty() }
+        if (current.isNotEmpty()) flushOut()
+        if (out.isEmpty()) return null
+
+        // which heard lines the aligned official lines replaced: a heard line whose own words matched the official
+        // text is covered, and a misheard line sitting on top of an aligned line's anchor time is its copy; heard
+        // lines in a gap between aligned stretches (a rap verse / another song of a remix) overlap neither and are
+        // left uncovered so the caller writes them with their own words instead of dropping them
+        val covered = HashSet<Int>()
+        for (index in heard.indices) {
+            val words = heard[index].words
+            if (words.isEmpty()) continue
+            val matched = matchedPerHeardLine[index]
+            if (matched > 0 && matched * 3 >= words.size) {
+                covered += index
+                continue
+            }
+            val heardStart = words.first().startMs
+            val heardEnd = words.last().endMs
+            val duration = (heardEnd - heardStart).coerceAtLeast(1L)
+            // official lines that only exist to bridge a missed gap cover the gap by their filled line span, while
+            // anchored lines cover their own heard stretch by the words that really matched inside it
+            var overlap = 0L
+            for (line in out.indices) {
+                val span = anchorSpans[line] ?: lineSpans[line]
+                val part = minOf(heardEnd, span.last) - maxOf(heardStart, span.first)
+                if (part > 0) overlap += part
+            }
+            if (overlap > 0 && overlap * 2 >= duration) {
+                covered += index
+            }
+        }
+        val refined = refineTiming(out)
+        if (refined.isEmpty()) return null
+        return Alignment(refined, covered)
     }
 
     private class AlignCanonWord(val line: Int, val text: String, val norm: String)
