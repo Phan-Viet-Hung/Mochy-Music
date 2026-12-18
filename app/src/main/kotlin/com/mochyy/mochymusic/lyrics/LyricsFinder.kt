@@ -358,13 +358,20 @@ internal object LyricsFinder {
         return song.lines.any { lineScore(heard, it) >= MixMatchThreshold }
     }
 
+    /** How many probe lines find a matching official line in [song]. */
+    fun probeMatches(song: CanonicalSong, probes: List<String>): Int {
+        if (probes.isEmpty() || song.lines.isEmpty()) return 0
+        val usable = probes.filter { normTokens(it).size >= 2 }
+        if (usable.isEmpty()) return 0
+        return usable.count { probe -> song.lines.any { lineScore(probe, it) >= MatchThreshold } }
+    }
+
     /** Fraction of probe lines that find a matching official line in [song]. */
     fun probeScore(song: CanonicalSong, probes: List<String>): Float {
         if (probes.isEmpty() || song.lines.isEmpty()) return 0f
         val usable = probes.filter { normTokens(it).size >= 2 }
         if (usable.isEmpty()) return 0f
-        val matched = usable.count { probe -> song.lines.any { lineScore(probe, it) >= MatchThreshold } }
-        return matched.toFloat() / usable.size
+        return probeMatches(song, probes).toFloat() / usable.size
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -505,10 +512,16 @@ internal object LyricsFinder {
             val (namedTitle, namedArtist) = named
             val found = searchByTitle(namedTitle, namedArtist, durationSec)
             val best = found.maxByOrNull { probeScore(it, probes) }
-            if (best != null && (titleMatches(best, namedTitle) || probeScore(best, probes) >= 0.5f)) return best
+            if (best != null && probeMatches(best, probes) >= 1 &&
+                (titleMatches(best, namedTitle) || probeScore(best, probes) >= 0.55f)
+            ) return best
         }
 
-        // 2. no source has the words: ask the model for the official lines and check them against the recording
+        // 2. no lyrics source has the words: only a model that can actually search the web is allowed to write
+        // them down, and the written words must match at least two heard lines and most of the probe lines. Without
+        // web search (Groq and other plain chat providers) a model asked for official lyrics invents them, which is
+        // worse than keeping the heard words, so that fallback is skipped
+        if (!webSearch) return null
         val modelSong = askOfficialLyrics(
             probes = probes,
             titleHint = named?.first ?: titleHint,
@@ -518,7 +531,10 @@ internal object LyricsFinder {
             model = model,
             webSearch = webSearch,
         ) ?: return null
-        return modelSong.takeIf { it.lines.size >= 2 && probeScore(it, probes) >= 0.5f }
+        val needed = min(2, probes.size)
+        return modelSong.takeIf {
+            it.lines.size >= 2 && probeMatches(it, probes) >= needed && probeScore(it, probes) >= 0.6f
+        }
     }
 
     /** The song title and artist the model names for a few heard lines, or null when it cannot tell. */

@@ -967,15 +967,17 @@ private fun AiListenChip(
     }
     var reason: String? = null
     if (shown != null) {
+        // the technical detail says how many slices/words were heard or why decoding failed
+        val extra = shown.detail?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
         reason = when (shown.reason) {
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.NoKey ->
                 stringResource(R.string.lyrics_ai_fail_no_key, shown.detail.orEmpty())
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.UnsupportedProvider ->
                 stringResource(R.string.lyrics_ai_fail_provider, shown.detail.orEmpty())
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.NoAudio ->
-                stringResource(R.string.lyrics_ai_fail_no_audio)
+                stringResource(R.string.lyrics_ai_fail_no_audio) + extra
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.NothingHeard ->
-                stringResource(R.string.lyrics_ai_fail_nothing)
+                stringResource(R.string.lyrics_ai_fail_nothing) + extra
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.ProviderError ->
                 stringResource(R.string.lyrics_ai_fail_server, shown.detail.orEmpty())
             com.mochyy.mochymusic.lyrics.AiLyrics.Failure.Reason.Offline ->

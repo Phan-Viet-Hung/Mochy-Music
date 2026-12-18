@@ -29,6 +29,7 @@ import com.mochyy.mochymusic.utils.dataStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +39,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.io.File
+import java.text.Normalizer
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
@@ -259,24 +261,29 @@ object AiLyrics {
             TranslationProviders.chatUrl(providerId, preferences[OpenRouterBaseUrlKey].orEmpty()),
         )
         val model = SpeechToText.modelFor(providerId, preferences[AiSttModelKey].orEmpty())
-        // the library title is deliberately not sent as a prompt: a Chinese or Russian video title made the model
-        // answer every slice in that language, which is how a Vietnamese verse came back as Chinese characters. The
-        // instruction only asks for the language actually being sung, and each slice is checked against it.
-        val prompt = "Lyrics sung in this clip. Transcribe the words exactly, in the language they are sung, " +
-            "never translate. The song may mix several languages."
-        // only a Vietnamese song is corrected by force: its title is a reliable sign, and Vietnamese heard as Chinese
-        // or Russian is the failure this guards against. A song whose title is in another script is left to auto
-        // detection, because forcing the title's language would mangle a Vietnamese verse inside a foreign-titled mix.
-        val expectedLanguage = LyricsFinder.languageHint(
+        // no text is sent as whisper's prompt: that field is a transcript continuation, not an instruction, and an
+        // English sentence in it made the model answer Vietnamese singing in English or in the language of the
+        // library title. The audio alone is asked, and the language is corrected from what came back.
+        val metaText = listOf(
             mediaMetadata.title,
             mediaMetadata.artists.joinToString { it.name },
             mediaMetadata.album?.title.orEmpty(),
-        )?.takeIf { it == "vi" }
-        val expectedScript = LyricsFinder.scriptOfLanguage(expectedLanguage)
+        ).filter { it.isNotBlank() }.joinToString(" ")
+        val metadataLanguage = LyricsFinder.languageHint(
+            mediaMetadata.title,
+            mediaMetadata.artists.joinToString { it.name },
+            mediaMetadata.album?.title.orEmpty(),
+        )
+        // only a Vietnamese name is treated as a language sign: "Nơi Này Có Anh" says Vietnamese, while a Chinese or
+        // Russian video title over a Vietnamese cover must not decide the language of the singing
+        val vietnameseSong = metadataLanguage == "vi"
+        val metadataLatin = metaText.any { it.isLetter() } && LyricsFinder.scriptFamily(metaText) == "latin"
+        val expectedScript = if (vietnameseSong) "latin" else null
 
         _listenProgress.value = 0f
         // one folder per run, so a stopped run can clean up without touching a newer run for the same song
         val dir = File(File(context.cacheDir, "ai-lyrics"), "${mediaMetadata.id.hashCode()}-${System.nanoTime()}")
+        var audioError: String? = null
         val chunks: List<AiLyricsAudio.Chunk> = try {
             AiLyricsAudio.chunks(mediaMetadata, dir) { heard -> _listenProgress.value = heard * 0.35f }
         } catch (e: CancellationException) {
@@ -284,66 +291,76 @@ object AiLyrics {
             _listenProgress.value = null
             throw e
         } catch (e: Exception) {
+            audioError = e.message ?: e.javaClass.simpleName
             emptyList()
         }
         if (chunks.isEmpty()) {
             runCatching { dir.deleteRecursively() }
             _listenProgress.value = null
-            fail(mediaMetadata.id, Failure.Reason.NoAudio)
+            fail(mediaMetadata.id, Failure.Reason.NoAudio, audioError ?: "no audio samples decoded")
             return Listening.Unavailable
         }
 
         val heard = ArrayList<HeardWord>()
         var failed = 0
         var heardSlices = 0
+        var totalSegments = 0
+        var keptSegments = 0
         var lastError: String? = null
         try {
             for ((index, chunk) in chunks.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 _listenProgress.value = 0.35f + 0.5f * index / chunks.size
                 val bytes = runCatching { chunk.file.readBytes() }.getOrNull()
+                if (bytes == null) lastError = "không đọc được tệp đoạn nhạc"
                 var outcome = if (bytes == null) null else SpeechToText.transcribeOutcome(
                     audio = bytes,
                     format = "wav",
                     endpoint = endpoint,
                     apiKey = apiKey,
                     model = model,
-                    prompt = prompt,
                 )
                 var result = outcome?.result
-                // a slice answered in a script this song is not in, with the model unsure of itself, is heard again in
-                // the song's own language; a confident answer in another script is a real language change of a mashup
-                if (bytes != null && result != null && needsSecondHearing(result, expectedLanguage, expectedScript)) {
+                // a slice answered in a script this song cannot be in (or in another language while the song's own
+                // name is clearly Vietnamese) is heard again in Vietnamese; the better answer is kept
+                if (bytes != null && result != null &&
+                    needsSecondHearing(result, vietnameseSong, metadataLatin, expectedScript)
+                ) {
                     val retry = SpeechToText.transcribeOutcome(
                         audio = bytes,
                         format = "wav",
                         endpoint = endpoint,
                         apiKey = apiKey,
                         model = model,
-                        prompt = prompt,
-                        language = expectedLanguage,
+                        language = "vi",
                     )
                     val retryResult = retry?.result
-                    if (retryResult != null && retryResult.words.isNotEmpty()) {
-                        result = retryResult
-                        outcome = retry
+                    if (retryResult != null && answerText(retryResult).isNotBlank()) {
+                        val picked = pickHearing(result, retryResult, vietnameseSong)
+                        result = picked
+                        outcome = if (picked === retryResult) retry else outcome
                     }
                 }
                 // the model was unsure and still answered in a script this song never uses: writing it would put
                 // Chinese or Russian words into a Vietnamese line, so the slice is dropped instead
                 val unusable = result != null && isForeignScript(result, expectedScript)
+                val answeredSegments = result?.segmentsTotal ?: 0
                 if (unusable) result = null
                 if (result == null) {
+                    totalSegments += answeredSegments
                     if (!unusable) {
                         outcome?.error?.let { lastError = it }
-                        // a provider that cannot hear at all would fail every slice, so two in a row end the listening
-                        // and the captions take over; one failure on its own is just a retry with the next slice
-                        if (++failed >= 2) break
+                        // a provider that cannot hear at all would fail every slice, so a few in a row end the
+                        // listening and the captions take over; one failure on its own is a retry with the next slice
+                        if (++failed >= 4 || isFatalError(lastError)) break
+                        delay(600L * failed)
                     }
                     continue
                 }
                 failed = 0
                 heardSlices += 1
+                totalSegments += result.segmentsTotal
+                keptSegments += result.segments.size
                 chunk.file.delete()
                 val span = (chunk.endMs - chunk.startMs).coerceAtLeast(1L)
                 // word times are the good answer; sentence times, a plain transcript, or words with no times at all
@@ -373,10 +390,16 @@ object AiLyrics {
         }
 
         if (heard.size < MinHeardWords) {
+            val detail = buildString {
+                append("nghe $heardSlices/${chunks.size} đoạn")
+                if (totalSegments > 0) append(", giữ $keptSegments/$totalSegments câu")
+                append(", ${heard.size} từ")
+                lastError?.takeIf { it.isNotBlank() }?.let { append("; $it") }
+            }
             if (heardSlices == 0 && lastError != null) {
                 fail(mediaMetadata.id, Failure.Reason.ProviderError, lastError)
             } else {
-                fail(mediaMetadata.id, Failure.Reason.NothingHeard)
+                fail(mediaMetadata.id, Failure.Reason.NothingHeard, detail)
             }
             return Listening.Unavailable
         }
@@ -413,7 +436,7 @@ object AiLyrics {
             }.filter { it.text.isNotBlank() })
         }.filter { it.words.isNotEmpty() }
         if (heardLines.isEmpty()) {
-            fail(mediaMetadata.id, Failure.Reason.NothingHeard)
+            fail(mediaMetadata.id, Failure.Reason.NothingHeard, "nghe $heardSlices/${chunks.size} đoạn nhưng không gom được dòng")
             return Listening.Unavailable
         }
 
@@ -425,12 +448,12 @@ object AiLyrics {
         }
         val finalLines = assembleLyrics(context, preferences, mediaMetadata, heardLines, segments)
         if (finalLines.isEmpty()) {
-            fail(mediaMetadata.id, Failure.Reason.NothingHeard)
+            fail(mediaMetadata.id, Failure.Reason.NothingHeard, "${heardLines.size} dòng nghe được nhưng không viết được lời")
             return Listening.Unavailable
         }
         val lrc = finalLines.mapNotNull { words -> if (words.isEmpty()) null else richLine(words) }.joinToString("\n")
         if (lrc.isBlank()) {
-            fail(mediaMetadata.id, Failure.Reason.NothingHeard)
+            fail(mediaMetadata.id, Failure.Reason.NothingHeard, "không tạo được dòng lời có mốc thời gian")
             return Listening.Unavailable
         }
         _failure.value = null
@@ -548,10 +571,9 @@ object AiLyrics {
         // the title is a stronger signal than the speech, and dropping a correct original was how misheard words won.
         if (tryTitle) {
             val fromLibrary = LyricsFinder.fromProviderLyrics(existingLyrics, title, artist)
-            if (fromLibrary != null &&
-                (LyricsFinder.titleMatches(fromLibrary, title) ||
-                    LyricsFinder.probeScore(fromLibrary, usable) >= CanonicalProbeMatch)
-            ) return fromLibrary
+            // fromProviderLyrics carries the requested title, so a title check against it would always pass; only
+            // the words themselves can tell whether the saved lyrics are the song that is actually playing
+            if (fromLibrary != null && LyricsFinder.probeScore(fromLibrary, usable) >= CanonicalProbeMatch) return fromLibrary
             val byTitle = LyricsFinder.searchByTitle(title, artist, mediaMetadata.duration)
             byTitle.firstOrNull { LyricsFinder.titleMatches(it, title) && it.lines.size >= 2 }?.let { return it }
             bestCanonical(byTitle, usable)?.let { return it }
@@ -576,10 +598,8 @@ object AiLyrics {
                     webSearch = providerId == "OpenRouter",
                     durationSec = mediaMetadata.duration,
                 )
-                if (identified != null &&
-                    (LyricsFinder.titleMatches(identified, title) ||
-                        LyricsFinder.probeScore(identified, usable) >= CanonicalProbeMatch)
-                ) return identified
+                // identifyByPhrase only returns a song whose words were checked against the heard lines
+                if (identified != null) return identified
             }
         }
         return null
@@ -722,27 +742,104 @@ object AiLyrics {
 
     private fun cleanLineText(raw: String): String = LyricsFinder.tidyText(raw)
 
+    /** The words a transcriber answer carries, whether it gave word times or only sentence sized pieces. */
+    private fun answerText(result: SpeechToText.Result): String = buildString {
+        if (result.words.isNotEmpty()) {
+            result.words.forEach { append(it.text).append(' ') }
+        } else {
+            result.segments.forEach { append(it.text).append(' ') }
+        }
+    }.trim()
+
+    private fun languageOf(result: SpeechToText.Result): String? =
+        result.language?.lowercase(Locale.ROOT)?.substringBefore('-')?.takeIf { it.isNotBlank() && it != "null" }
+
+    private fun confidence(result: SpeechToText.Result): Double = result.avgLogprob ?: 0.0
+
     /**
-     * Whether a heard slice should be heard again in the song's own language. Only a slice the model itself was unsure
-     * about is re-heard: a confident answer in another script is a real language change inside a mashup and is kept.
+     * Whether a heard slice should be heard again in Vietnamese. A Vietnamese-named song answered in another script
+     * or labelled as another language is always re-heard in Vietnamese and the better reading is chosen; another
+     * Latin-titled song is re-heard only when the model was unsure of a non-Latin or non-Vietnamese Latin answer.
+     * A confident foreign answer is a real language change inside a mashup and is kept.
      */
     private fun needsSecondHearing(
         result: SpeechToText.Result,
-        language: String?,
+        vietnameseSong: Boolean,
+        metadataLatin: Boolean,
         expectedScript: String?,
     ): Boolean {
-        if (language == null || expectedScript == null || result.words.isEmpty()) return false
-        val text = result.words.joinToString(" ") { it.text }
-        if (LyricsFinder.scriptFamily(text) == expectedScript) return false
-        return (result.avgLogprob ?: 0.0) < RetryLogprob
+        val text = answerText(result)
+        if (text.isBlank()) return false
+        val script = LyricsFinder.scriptFamily(text)
+        val language = languageOf(result)
+        val sure = confidence(result)
+        if (vietnameseSong) {
+            if (script != "latin") return true
+            // a Vietnamese-named song that came back labelled as another language is checked in Vietnamese too; the
+            // confidence picker keeps the first reading for a genuinely foreign verse in a mashup
+            if (language != null && language != "vi") return true
+            return false
+        }
+        if (expectedScript != null && script != expectedScript) return sure < RetryLogprob
+        if (metadataLatin && script != "latin") return sure < -0.35
+        // a Latin title with a Latin answer the model itself is unsure of could still be Vietnamese singing heard
+        // as English or French; a confident Latin answer is kept as it is
+        if (metadataLatin && script == "latin" && language != null && language != "vi") return sure < RetryLogprob
+        return false
     }
 
-    /** A shaky answer in a script this song never uses: better a missing slice than Chinese words in a Vietnamese line. */
+    /**
+     * Chooses between the auto-detected reading and the Vietnamese one. A forced wrong language lowers whisper's
+     * own confidence, so the reading the model was surer of wins, and a Vietnamese answer is preferred when the song's
+     * own name says Vietnamese and the two readings are close.
+     */
+    private fun pickHearing(
+        first: SpeechToText.Result,
+        retry: SpeechToText.Result,
+        vietnameseSong: Boolean,
+    ): SpeechToText.Result {
+        val firstText = answerText(first)
+        val retryText = answerText(retry)
+        val firstLatin = LyricsFinder.scriptFamily(firstText) == "latin"
+        val retryLatin = LyricsFinder.scriptFamily(retryText) == "latin"
+        // the retry was asked in Vietnamese; an answer in yet another script means the request did not take
+        if (!retryLatin && firstLatin) return first
+        val firstVi = lyricsAreVietnamese(first, firstText)
+        val retryVi = lyricsAreVietnamese(retry, retryText)
+        if (vietnameseSong) {
+            // a forced Vietnamese reading must be at least as confident as the first one to win, otherwise the
+            // first was a real foreign verse inside a Vietnamese song; a provider that reports no confidence
+            // cannot say which reading is better, so the Vietnamese one is preferred for a Vietnamese song
+            if (retryVi && !firstVi) {
+                val comparable = first.avgLogprob != null && retry.avgLogprob != null
+                return if (!comparable || confidence(retry) > confidence(first)) retry else first
+            }
+            if (firstVi && !retryVi) return first
+        }
+        if (retryLatin && !firstLatin && confidence(retry) >= confidence(first) - 0.15) return retry
+        return if (confidence(retry) > confidence(first) + 0.1) retry else first
+    }
+
+    private fun lyricsAreVietnamese(result: SpeechToText.Result, text: String): Boolean =
+        languageOf(result) == "vi" || LyricsFinder.looksVietnamese(text)
+
+    /** A confident answer in a script this song never uses: better a missing slice than wrong-script words in a line. */
     private fun isForeignScript(result: SpeechToText.Result, expectedScript: String?): Boolean {
-        if (expectedScript == null || result.words.isEmpty()) return false
-        val text = result.words.joinToString(" ") { it.text }
+        if (expectedScript == null) return false
+        val text = answerText(result)
+        if (text.isBlank()) return false
         if (LyricsFinder.scriptFamily(text) == expectedScript) return false
-        return (result.avgLogprob ?: 0.0) < DropForeignLogprob
+        return confidence(result) < DropForeignLogprob
+    }
+
+    /** An error no retry can fix: a rejected key, an unknown model or a spent daily quota would fail every slice. */
+    private fun isFatalError(error: String?): Boolean {
+        val text = error?.lowercase(Locale.ROOT) ?: return false
+        return text.contains("401") || text.contains("403") || text.contains("404") ||
+            text.contains("invalid api key") || text.contains("api key not valid") ||
+            text.contains("model_not_found") || text.contains("model not found") ||
+            text.contains("permission") || text.contains("blocked") ||
+            text.contains("requests per day") || text.contains("rpd")
     }
 
 
@@ -914,8 +1011,9 @@ object AiLyrics {
         while (index < heardTexts.size && calls < MaxRepairCalls) {
             val chunk = heardTexts.subList(index, minOf(index + RepairChunk, heardTexts.size))
             val answer = askRepair(chunk, mediaMetadata, apiKey, baseUrl, model, search = canSearch && calls == 0)
-            if (answer != null && answer.size == chunk.size) {
-                out += answer
+            val checked = if (answer != null) verifiedRepair(chunk, answer) else null
+            if (checked != null) {
+                out += checked
                 repairedAny = true
             } else {
                 // a chunk that could not be checked keeps the heard words with their own times
@@ -926,6 +1024,53 @@ object AiLyrics {
         }
         return out.takeIf { repairedAny && it.size == heardTexts.size }
     }
+
+    /**
+     * Checks every line the chat model sent back against the line that was actually heard. A line rewritten into
+     * unrelated words (the model inventing official lyrics it does not know), a line that changed language, or a
+     * line that grew or shrank out of shape is rejected and the heard line is kept instead. Null when nothing in
+     * the chunk could be trusted.
+     */
+    private fun verifiedRepair(heardLines: List<String>, answer: List<String>): List<String>? {
+        if (answer.size != heardLines.size) return null
+        val out = ArrayList<String>(heardLines.size)
+        var changed = 0
+        for (index in heardLines.indices) {
+            val heard = heardLines[index]
+            val fixed = answer[index].trim()
+            if (fixed.isBlank() || !repairAgrees(heard, fixed)) {
+                out += heard
+                continue
+            }
+            out += fixed
+            if (!fixed.equals(heard, ignoreCase = true)) changed++
+        }
+        return out.takeIf { changed > 0 }
+    }
+
+    // at least two fifths of the shorter line's words must survive, compared without Vietnamese marks so a line
+    // where whisper dropped the dấu and the model put them back still counts as the same words
+    private fun repairAgrees(heard: String, fixed: String): Boolean {
+        val a = checkWords(heard)
+        val b = checkWords(fixed)
+        if (a.isEmpty() || b.isEmpty()) return a.isEmpty() && b.isEmpty()
+        if (LyricsFinder.scriptFamily(fixed) != LyricsFinder.scriptFamily(heard)) return false
+        if (a == b) return true
+        val small = min(a.size, b.size)
+        val large = max(a.size, b.size)
+        if (large > small * 3 + 2) return false
+        val common = a.toSet().intersect(b.toSet()).size
+        return common * 5 >= small * 2
+    }
+
+    private fun checkWords(text: String): List<String> = Normalizer.normalize(text, Normalizer.Form.NFD)
+        .replace(Regex("\\p{M}+"), "")
+        .replace('đ', 'd')
+        .replace('Đ', 'D')
+        .lowercase(Locale.ROOT)
+        .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+        .split(Regex("\\s+"))
+        .filter { it.isNotEmpty() }
 
     // the prompt of the lyricist: official words where they are known, heard words kept where they are not
     private suspend fun askRepair(
@@ -941,16 +1086,29 @@ object AiLyrics {
             .filter { it.isNotBlank() }
             .joinToString(" — ")
             .take(200)
-        val system = """
-            Bạn là biên tập viên lời bài hát. Dưới đây là lời đã được nhận dạng tự động từ chính bản thu này; hãy sửa lại cho đúng những gì thực sự được hát.
+        val knowledge = if (search) {
+            """
             Hãy dùng hiểu biết của bạn về lời chính thức của bài hát (và tìm kiếm web khi có thể) để nhận ra bài hát và sửa những từ bị nghe nhầm.
             Nếu đây là bản remix, mashup hay liên khúc nhiều bài: hãy nhận ra từng đoạn đang hát bài nào và dùng đúng lời chính thức của bài đó cho đoạn ấy.
+            Chỉ thay lời khi bạn chắc chắn đó là lời chính thức của đúng bài hát này; nếu không chắc, trả lại nguyên văn dòng đã nghe.
+            """.trimIndent()
+        } else {
+            """
+            Bạn KHÔNG có công cụ tìm kiếm và không được tự nghĩ ra lời bài hát.
+            Chỉ sửa những từ nghe nhầm, thiếu dấu, sai chính tả hoặc sai ngữ pháp rõ ràng dựa trên chính những từ đã nghe và các dòng xung quanh.
+            TUYỆT ĐỐI không thay dòng bằng lời bạn nhớ hay suy đoán, không dịch, không thêm chữ không có trong bản thu.
+            Nếu không chắc, trả lại nguyên văn dòng đã nghe.
+            """.trimIndent()
+        }
+        val system = """
+            Bạn là biên tập viên lời bài hát. Dưới đây là lời đã được nhận dạng tự động từ chính bản thu này; hãy sửa lại cho đúng những gì thực sự được hát.
+            $knowledge
             Quy tắc bắt buộc:
             - Trả về DUY NHẤT một JSON array gồm đúng ${lines.size} chuỗi, đúng thứ tự từng dòng như đầu vào.
             - Mỗi chuỗi là lời đã sửa của đúng dòng đó. Không thêm dòng, không bớt dòng, không gộp hay tách dòng.
             - Dòng nào không phải lời hát (lời dẫn, quảng cáo, tiếng ồn, im lặng) thì trả về chuỗi rỗng "".
             - Không dịch, giữ nguyên ngôn ngữ gốc. Chỉ sửa chữ, chính tả, dấu câu cho đúng lời hát.
-            - Không bịa thêm lời không được hát trong dòng đó; nếu không chắc thì giữ gần với những gì đã nghe.
+            - Không bịa thêm lời không được hát trong dòng đó.
         """.trimIndent()
         val user = """
             Bài hát: $song

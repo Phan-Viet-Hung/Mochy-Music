@@ -5,6 +5,7 @@ package com.mochyy.mochymusic.api
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -43,6 +44,8 @@ object SpeechToText {
          * model itself was unsure, which is how a Vietnamese line heard as Chinese can be told apart from real Chinese.
          */
         val avgLogprob: Double? = null,
+        /** How many segments the provider sent before filtering, so a failure can say how much was dropped. */
+        val segmentsTotal: Int = 0,
     )
 
     /** A heard slice, or the reason the provider would not hear it, so the page can say what went wrong. */
@@ -89,6 +92,9 @@ object SpeechToText {
         val chosen = typed.trim()
         if (chosen.isBlank()) return defaultModel(provider)
         if (provider == "Gemini" && !chosen.contains("gemini", ignoreCase = true)) return defaultModel(provider)
+        // a chat model pasted here cannot hear audio at all; groq's only audio models are whisper ones, so a
+        // leftover chat model name would 404 every slice
+        if (provider == "Groq" && !chosen.contains("whisper", ignoreCase = true)) return defaultModel(provider)
         return chosen.removePrefix("models/")
     }
 
@@ -137,7 +143,7 @@ object SpeechToText {
 
         val encoded = Base64.encodeToString(audio, Base64.NO_WRAP)
         if (url.host.endsWith(GeminiHost)) {
-            return@withContext gemini(encoded, apiKey, model, endpoint, prompt)
+            return@withContext gemini(encoded, apiKey, model, endpoint, prompt, language)
         }
 
         // OpenRouter reads the base64 json shape, the OpenAI compatible providers read a form upload; the shape the
@@ -151,16 +157,45 @@ object SpeechToText {
         }
         val attempts = if (url.host.endsWith(OpenRouterHost)) jsonAttempts + formAttempts else formAttempts + jsonAttempts
         var error: String? = null
-        for (requestBody in attempts) {
-            val reply = post(url.toString(), apiKey, requestBody, bearer = true)
-            if (reply.body == null) {
-                error = reply.error ?: error
-                continue
+        // a free tier answers 429 or 502 under load: the slice is waited out and sent again instead of being lost
+        var round = 0
+        while (round < 3) {
+            for (requestBody in attempts) {
+                val reply = post(url.toString(), apiKey, requestBody, bearer = true)
+                if (reply.body == null) {
+                    error = reply.error ?: error
+                    // another request shape cannot fix a rate limit or a rejected key, so stop wasting calls
+                    if (isBusy(reply.error) || isRejected(reply.error)) break
+                    continue
+                }
+                parse(reply.body)?.let { return@withContext Outcome(it, null) }
+                error = "unreadable answer"
             }
-            parse(reply.body)?.let { return@withContext Outcome(it, null) }
-            error = "unreadable answer"
+            if (round >= 2 || !isBusy(error)) break
+            delay(2_000L shl round)
+            round++
         }
         Outcome(null, error ?: "no answer")
+    }
+
+    // the provider was busy (rate limit or a service fault), not refusing the request itself
+    private fun isBusy(error: String?): Boolean {
+        val text = error.orEmpty().lowercase(java.util.Locale.ROOT)
+        return text.contains("429") || text.contains("rate") || text.contains("quota") ||
+            text.contains("exhaust") || text.contains("http 5") || text.contains("500") ||
+            text.contains("502") || text.contains("503") || text.contains("504") ||
+            text.contains("timeout") || text.contains("timed out") || text.contains("network") ||
+            text.contains("connection") || text.contains("overload") || text.contains("server error") ||
+            text.contains("service unavailable") || text.contains("bad gateway") || text.contains("try again")
+    }
+
+    // the provider refused the key or model itself: retrying or another shape would fail the same way
+    private fun isRejected(error: String?): Boolean {
+        val text = error.orEmpty().lowercase(java.util.Locale.ROOT)
+        return text.contains("401") || text.contains("403") || text.contains("404") ||
+            text.contains("invalid api key") || text.contains("api key not valid") ||
+            text.contains("model_not_found") || text.contains("model not found") ||
+            text.contains("permission") || text.contains("blocked")
     }
 
     private fun body(
@@ -212,6 +247,7 @@ object SpeechToText {
         model: String,
         chatUrl: String,
         prompt: String?,
+        language: String?,
     ): Outcome {
         val base = geminiBase(chatUrl) ?: return Outcome(null, "bad address")
         val name = model.removePrefix("models/")
@@ -227,24 +263,33 @@ object SpeechToText {
             appendLine("- start and end are seconds from the beginning of this audio clip.")
             appendLine("- Keep one word per entry, punctuation may stay attached.")
             appendLine("- If you cannot time each word, return segments instead: {\"segments\":[{\"text\":\"<line>\",\"start\":0.0,\"end\":0.0}]}")
+            if (!language.isNullOrBlank()) appendLine("- The words being sung are mainly in language: $language.")
             if (!prompt.isNullOrBlank()) append("Title and artist hint: ").append(prompt.take(220))
         }
 
         // the structured flag is dropped on the retry: a model that rejects responseMimeType still hears the audio
         var error: String? = null
-        for (structured in listOf(true, false)) {
-            val reply = post(url, apiKey, geminiBody(encoded, instruction, structured), bearer = false)
-            if (reply.body == null) {
-                error = reply.error ?: error
-                continue
+        var round = 0
+        while (round < 3) {
+            for (structured in listOf(true, false)) {
+                val reply = post(url, apiKey, geminiBody(encoded, instruction, structured), bearer = false)
+                if (reply.body == null) {
+                    error = reply.error ?: error
+                    if (isBusy(reply.error) || isRejected(reply.error)) break
+                    continue
+                }
+                val answer = geminiAnswer(reply.body)
+                if (answer.second != null) {
+                    error = answer.second
+                    if (isBusy(answer.second) || isRejected(answer.second)) break
+                    continue
+                }
+                answer.first?.let { parseGemini(it) }?.let { return Outcome(it, null) }
+                error = "unreadable answer"
             }
-            val answer = geminiAnswer(reply.body)
-            if (answer.second != null) {
-                error = answer.second
-                continue
-            }
-            answer.first?.let { parseGemini(it) }?.let { return Outcome(it, null) }
-            error = "unreadable answer"
+            if (round >= 2 || !isBusy(error)) break
+            delay(2_000L shl round)
+            round++
         }
         return Outcome(null, error ?: "no answer")
     }
@@ -403,7 +448,10 @@ object SpeechToText {
         val language = json.optString("language").takeIf { it.isNotBlank() && it != "null" }
         // an answer that was all music or junk is still a successful answer: nothing was sung in this slice, so the
         // caller moves on to the next one instead of counting it as a provider failure
-        if (hadSegments && keptSegments.isEmpty()) return Result(language, emptyList(), emptyList())
+        val segmentsTotal = segmentArray?.length() ?: 0
+        if (hadSegments && keptSegments.isEmpty()) {
+            return Result(language, emptyList(), emptyList(), segmentsTotal = segmentsTotal)
+        }
 
         var words = json.optJSONArray("words").toWords("word")
         if (keptRanges.isNotEmpty()) {
@@ -414,11 +462,15 @@ object SpeechToText {
         }
 
         val text = json.optString("text").trim()
-        if (!hadSegments && text.isNotBlank() && isSpokenJunk(text)) return Result(language, emptyList(), emptyList())
-        if (!hadSegments && words.isNotEmpty() && isSpokenJunk(words.joinToString(" ") { it.text })) {
-            return Result(language, emptyList(), emptyList())
+        if (!hadSegments && text.isNotBlank() && isSpokenJunk(text)) {
+            return Result(language, emptyList(), emptyList(), segmentsTotal = segmentsTotal)
         }
-        if (words.isEmpty() && keptSegments.isEmpty() && text.isBlank()) return Result(language, emptyList(), emptyList())
+        if (!hadSegments && words.isNotEmpty() && isSpokenJunk(words.joinToString(" ") { it.text })) {
+            return Result(language, emptyList(), emptyList(), segmentsTotal = segmentsTotal)
+        }
+        if (words.isEmpty() && keptSegments.isEmpty() && text.isBlank()) {
+            return Result(language, emptyList(), emptyList(), segmentsTotal = segmentsTotal)
+        }
         // a model that only answered with a wall of text still gives the caller something to time locally
         val plain = if (words.isEmpty() && keptSegments.isEmpty() && text.isNotBlank()) {
             listOf(Word(text, 0L, 0L))
@@ -430,6 +482,7 @@ object SpeechToText {
             words = words.ifEmpty { plain },
             segments = keptSegments,
             avgLogprob = confidence,
+            segmentsTotal = segmentsTotal,
         )
     }
 
@@ -445,10 +498,12 @@ object SpeechToText {
         if (isSpokenJunk(text)) return false
         val noSpeech = item.optDouble("no_speech_prob", -1.0)
         val logprob = item.optDouble("avg_logprob", 0.0)
-        // both signals together: music often looks like "no speech" on its own, so one is not enough
-        if (noSpeech >= 0.75 && logprob <= -0.5) return false
-        if (item.has("avg_logprob") && logprob <= -1.0) return false
-        if (item.has("compression_ratio") && item.optDouble("compression_ratio", 0.0) >= 2.4) return false
+        // sung words are harder to hear than speech, so only a segment that is both clearly "not speech" and very
+        // unsure is dropped; music alone often looks like no-speech while the words in it are still right
+        if (noSpeech >= 0.85 && logprob <= -0.8) return false
+        if (item.has("avg_logprob") && logprob <= -1.4) return false
+        // a looping hallucination repeats itself; a normal chorus line repeated a few times must not be dropped
+        if (item.has("compression_ratio") && item.optDouble("compression_ratio", 0.0) >= 3.0 && logprob <= -0.7) return false
         return true
     }
 
