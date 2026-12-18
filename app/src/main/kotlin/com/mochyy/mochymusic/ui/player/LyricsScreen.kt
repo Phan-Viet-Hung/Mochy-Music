@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
@@ -25,11 +26,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
@@ -125,10 +129,12 @@ import com.mochyy.mochymusic.constants.TranslateLanguageKey
 import com.mochyy.mochymusic.constants.TranslateLyricsKey
 import com.mochyy.mochymusic.constants.TranslateSourceLanguageKey
 import com.mochyy.mochymusic.constants.TranslateModeKey
+import com.mochyy.mochymusic.lyrics.AiLyrics
 import com.mochyy.mochymusic.lyrics.LyricsEntry
 import com.mochyy.mochymusic.lyrics.LyricsTranslationHelper
 import com.mochyy.mochymusic.lyrics.LyricsUtils
 import com.mochyy.mochymusic.utils.rememberPreference
+import com.mochyy.mochymusic.ui.component.DefaultDialog
 import com.mochyy.mochymusic.ui.theme.PlayerColorExtractor
 import com.mochyy.mochymusic.viewmodels.LyricsScreenViewModel
 import kotlin.math.roundToInt
@@ -240,11 +246,18 @@ fun LyricsScreen(
     val aiEmpty by viewModel.aiEmpty.collectAsState()
     // how much of the recording the listening model has heard, so a long song does not look stuck
     val listenProgress by com.mochyy.mochymusic.lyrics.AiLyrics.listenProgress.collectAsState()
+    // what the listener has heard, found and written so far, shown when the listening chip is tapped
+    val allListenStatus by com.mochyy.mochymusic.lyrics.AiLyrics.listenStatus.collectAsState()
     // why the last listen produced nothing, so "AI is not hearing the song" is visible instead of silent
     val aiFailure by com.mochyy.mochymusic.lyrics.AiLyrics.failure.collectAsState()
     val density = LocalDensity.current
 
     val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
+    val liveListenStatus = allListenStatus?.takeIf { it.songId == mediaMetadata?.id }
+    var showListenDetails by remember { mutableStateOf(false) }
+    LaunchedEffect(liveListenStatus == null) {
+        if (liveListenStatus == null) showListenDetails = false
+    }
     val lyricsEntity by playerConnection.currentLyrics.collectAsState(initial = null)
     // kept as state rather than read here, so 15 hz position ticks only recalculate the derived line indices
     val progress = playerConnection.progressState.collectAsState()
@@ -660,6 +673,11 @@ fun LyricsScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color.White.copy(alpha = 0.55f),
                                 textAlign = TextAlign.Center,
+                                modifier = if (liveListenStatus != null) {
+                                    Modifier.clickable { showListenDetails = true }
+                                } else {
+                                    Modifier
+                                },
                             )
                             Spacer(Modifier.height(10.dp))
                             Text(
@@ -919,11 +937,13 @@ fun LyricsScreen(
                 songId = mediaMetadata?.id,
                 working = aiWorking || listenProgress != null,
                 progress = listenProgress,
+                status = liveListenStatus,
                 failure = aiFailure,
                 onClick = {
                     com.mochyy.mochymusic.lyrics.AiLyrics.clearFailure()
                     mediaMetadata?.let(viewModel::writeAiLyrics)
                 },
+                onShowDetails = { showListenDetails = true },
                 onStop = viewModel::stopAiLyrics,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -939,6 +959,18 @@ fun LyricsScreen(
     shareSession?.let { pick ->
         mediaMetadata?.let { song -> LyricsSongShare(song, pick, lines, onDismiss = { shareSession = null }) }
     }
+
+    if (showListenDetails && liveListenStatus != null) {
+        AiListenDetailsDialog(
+            status = liveListenStatus,
+            working = aiWorking || listenProgress != null,
+            onDismiss = { showListenDetails = false },
+            onStop = {
+                showListenDetails = false
+                viewModel.stopAiLyrics()
+            },
+        )
+    }
 }
 
 /**
@@ -952,8 +984,10 @@ private fun AiListenChip(
     songId: String?,
     working: Boolean,
     progress: Float?,
-    failure: com.mochyy.mochymusic.lyrics.AiLyrics.Failure?,
+    status: AiLyrics.ListenStatus?,
+    failure: AiLyrics.Failure?,
     onClick: () -> Unit,
+    onShowDetails: () -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -991,7 +1025,13 @@ private fun AiListenChip(
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
                     .background(Color.Black.copy(alpha = 0.46f))
-                    .then(if (working) Modifier else Modifier.clickable(onClick = onClick))
+                    .then(
+                        when {
+                            working && status != null -> Modifier.clickable(onClick = onShowDetails)
+                            working -> Modifier
+                            else -> Modifier.clickable(onClick = onClick)
+                        },
+                    )
                     .padding(horizontal = 10.dp, vertical = 7.dp),
             ) {
                 Icon(
@@ -1038,6 +1078,224 @@ private fun AiListenChip(
                 modifier = Modifier.widthIn(max = 230.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun AiListenDetailsDialog(
+    status: AiLyrics.ListenStatus,
+    working: Boolean,
+    onDismiss: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val percent = (status.progress.coerceIn(0f, 1f) * 100f).toInt().coerceIn(0, 100)
+    val lookup = listOfNotNull(
+        status.searchTitle?.takeIf { it.isNotBlank() },
+        status.searchArtist?.takeIf { it.isNotBlank() },
+    ).joinToString(" — ")
+    val phase = when (status.phase) {
+        AiLyrics.ListenStatus.Phase.Audio -> stringResource(R.string.lyrics_ai_phase_audio)
+        AiLyrics.ListenStatus.Phase.Transcribing -> stringResource(R.string.lyrics_ai_phase_transcribing)
+        AiLyrics.ListenStatus.Phase.Identifying -> when {
+            status.searchTitle.isNullOrBlank() &&
+                status.events.lastOrNull()?.kind == AiLyrics.ListenStatus.Event.Kind.LookupPhrase ->
+                stringResource(R.string.lyrics_ai_phase_lookup_phrase)
+            lookup.isNotBlank() -> stringResource(R.string.lyrics_ai_phase_lookup_title, lookup)
+            else -> stringResource(R.string.lyrics_ai_phase_identifying)
+        }
+        AiLyrics.ListenStatus.Phase.Writing -> stringResource(R.string.lyrics_ai_phase_writing)
+        AiLyrics.ListenStatus.Phase.Repairing ->
+            stringResource(R.string.lyrics_ai_phase_repairing, status.processedLines, status.totalLines)
+        AiLyrics.ListenStatus.Phase.Captions -> stringResource(R.string.lyrics_ai_phase_captions)
+        AiLyrics.ListenStatus.Phase.Done -> stringResource(R.string.lyrics_ai_phase_done, status.writtenLines)
+    }
+    val searched = status.events.any {
+        it.kind == AiLyrics.ListenStatus.Event.Kind.LookupTitle ||
+            it.kind == AiLyrics.ListenStatus.Event.Kind.LookupPhrase ||
+            it.kind == AiLyrics.ListenStatus.Event.Kind.Found ||
+            it.kind == AiLyrics.ListenStatus.Event.Kind.NotFound
+    }
+    DefaultDialog(
+        onDismiss = onDismiss,
+        icon = { Icon(painterResource(R.drawable.sparks), contentDescription = null) },
+        title = { Text(stringResource(R.string.lyrics_ai_details_title)) },
+        buttons = {
+            if (working) {
+                TextButton(onClick = onStop) { Text(stringResource(R.string.lyrics_ai_details_stop)) }
+            }
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.lyrics_ai_details_close)) }
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 430.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                text = "$percent%",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(Modifier.height(6.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)),
+            ) {
+                if (status.progress > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(status.progress.coerceIn(0f, 1f))
+                            .height(6.dp)
+                            .background(MaterialTheme.colorScheme.primary),
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = phase,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (status.totalSlices > 0 && status.phase != AiLyrics.ListenStatus.Phase.Audio) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = stringResource(
+                        R.string.lyrics_ai_heard_summary,
+                        status.heardSlices,
+                        status.totalSlices,
+                        status.heardWords,
+                        status.heardLines,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (status.totalLines > 0 &&
+                (status.phase == AiLyrics.ListenStatus.Phase.Writing ||
+                    status.phase == AiLyrics.ListenStatus.Phase.Repairing)
+            ) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = stringResource(
+                        R.string.lyrics_ai_written_summary,
+                        status.processedLines,
+                        status.totalLines,
+                        status.writtenLines,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            val foundTitle = status.foundTitle
+            if (!foundTitle.isNullOrBlank() || searched) {
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = stringResource(R.string.lyrics_ai_found_header),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.height(4.dp))
+                if (!foundTitle.isNullOrBlank()) {
+                    val source = status.foundSource?.let { aiSourceLabel(it) }.orEmpty()
+                    Text(
+                        text = stringResource(
+                            R.string.lyrics_ai_found_song,
+                            foundTitle,
+                            status.foundArtist.orEmpty(),
+                            source,
+                            status.foundLines,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                } else {
+                    Text(
+                        text = stringResource(R.string.lyrics_ai_found_none),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            if (status.events.isNotEmpty()) {
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = stringResource(R.string.lyrics_ai_event_header),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.height(4.dp))
+                status.events.forEach { event ->
+                    Row(modifier = Modifier.padding(vertical = 2.dp)) {
+                        Text(
+                            text = "•",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = aiEventText(event),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun aiSourceLabel(source: AiLyrics.ListenStatus.Source): String = when (source) {
+    AiLyrics.ListenStatus.Source.Saved -> stringResource(R.string.lyrics_ai_source_saved)
+    AiLyrics.ListenStatus.Source.Library -> stringResource(R.string.lyrics_ai_source_library)
+    AiLyrics.ListenStatus.Source.Lrclib -> stringResource(R.string.lyrics_ai_source_lrclib)
+    AiLyrics.ListenStatus.Source.Ai -> stringResource(R.string.lyrics_ai_source_ai)
+}
+
+@Composable
+private fun aiEventText(event: AiLyrics.ListenStatus.Event): String {
+    val song = listOfNotNull(
+        event.title?.takeIf { it.isNotBlank() },
+        event.artist?.takeIf { it.isNotBlank() },
+    ).joinToString(" — ")
+    return when (event.kind) {
+        AiLyrics.ListenStatus.Event.Kind.Audio ->
+            stringResource(R.string.lyrics_ai_event_audio, event.count)
+        AiLyrics.ListenStatus.Event.Kind.Lines ->
+            stringResource(R.string.lyrics_ai_event_lines, event.count)
+        AiLyrics.ListenStatus.Event.Kind.LookupTitle ->
+            stringResource(R.string.lyrics_ai_event_lookup_title, song)
+        AiLyrics.ListenStatus.Event.Kind.LookupPhrase ->
+            stringResource(R.string.lyrics_ai_event_lookup_phrase)
+        AiLyrics.ListenStatus.Event.Kind.Found -> {
+            val source = event.source?.let { aiSourceLabel(it) }.orEmpty()
+            stringResource(
+                R.string.lyrics_ai_event_found,
+                event.title.orEmpty(),
+                event.artist.orEmpty(),
+                source,
+                event.count,
+            )
+        }
+        AiLyrics.ListenStatus.Event.Kind.NotFound ->
+            if (!event.title.isNullOrBlank()) {
+                stringResource(R.string.lyrics_ai_event_not_found_title, event.title)
+            } else {
+                stringResource(R.string.lyrics_ai_event_not_found_heard)
+            }
+        AiLyrics.ListenStatus.Event.Kind.Align ->
+            stringResource(R.string.lyrics_ai_event_align, event.title.orEmpty(), event.count)
+        AiLyrics.ListenStatus.Event.Kind.Captions ->
+            stringResource(R.string.lyrics_ai_event_captions, event.count)
+        AiLyrics.ListenStatus.Event.Kind.Done ->
+            stringResource(R.string.lyrics_ai_event_done, event.count)
     }
 }
 

@@ -68,6 +68,7 @@ constructor(
                 // stopped by hand: keep whatever lyrics were already on screen
                 throw e
             } finally {
+                AiLyrics.clearLiveProgress()
                 if (aiJob === self) {
                     aiJob = null
                     _aiWorking.value = false

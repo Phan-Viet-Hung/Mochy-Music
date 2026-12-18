@@ -171,7 +171,7 @@ object SpeechToText {
                 parse(reply.body)?.let { return@withContext Outcome(it, null) }
                 error = "unreadable answer"
             }
-            if (round >= 2 || !isBusy(error)) break
+            if (round >= 2 || !isBusy(error) || isThrottled(error)) break
             delay(2_000L shl round)
             round++
         }
@@ -187,6 +187,13 @@ object SpeechToText {
             text.contains("timeout") || text.contains("timed out") || text.contains("network") ||
             text.contains("connection") || text.contains("overload") || text.contains("server error") ||
             text.contains("service unavailable") || text.contains("bad gateway") || text.contains("try again")
+    }
+
+    // a rate limit or used up daily quota will not clear in the next few seconds; report it instead of asking again
+    private fun isThrottled(error: String?): Boolean {
+        val text = error.orEmpty().lowercase(java.util.Locale.ROOT)
+        return text.contains("rate limit") || text.contains("rate_limit") || text.contains("429") ||
+            text.contains("quota") || text.contains("requests per day") || text.contains("rpd")
     }
 
     // the provider refused the key or model itself: retrying or another shape would fail the same way
@@ -287,7 +294,7 @@ object SpeechToText {
                 answer.first?.let { parseGemini(it) }?.let { return Outcome(it, null) }
                 error = "unreadable answer"
             }
-            if (round >= 2 || !isBusy(error)) break
+            if (round >= 2 || !isBusy(error) || isThrottled(error)) break
             delay(2_000L shl round)
             round++
         }

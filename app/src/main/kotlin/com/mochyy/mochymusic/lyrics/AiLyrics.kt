@@ -58,6 +58,98 @@ object AiLyrics {
     private val _listenProgress = MutableStateFlow<Float?>(null)
     val listenProgress: StateFlow<Float?> = _listenProgress.asStateFlow()
 
+    /** What the listener has heard, found and written so far; tapping the listening chip shows it. */
+    data class ListenStatus(
+        val songId: String,
+        val progress: Float,
+        val phase: Phase,
+        val songTitle: String? = null,
+        val songArtist: String? = null,
+        val searchTitle: String? = null,
+        val searchArtist: String? = null,
+        val foundTitle: String? = null,
+        val foundArtist: String? = null,
+        val foundSource: Source? = null,
+        val foundLines: Int = 0,
+        val heardSlices: Int = 0,
+        val totalSlices: Int = 0,
+        val heardWords: Int = 0,
+        val heardLines: Int = 0,
+        val processedLines: Int = 0,
+        val writtenLines: Int = 0,
+        val totalLines: Int = 0,
+        val events: List<Event> = emptyList(),
+    ) {
+        enum class Phase { Audio, Transcribing, Identifying, Writing, Repairing, Captions, Done }
+        enum class Source { Saved, Library, Lrclib, Ai }
+        data class Event(
+            val kind: Kind,
+            val title: String? = null,
+            val artist: String? = null,
+            val source: Source? = null,
+            val count: Int = 0,
+            val total: Int = 0,
+        ) {
+            enum class Kind { Audio, Lines, LookupTitle, LookupPhrase, Found, NotFound, Align, Captions, Done }
+        }
+    }
+
+    private val _listenStatus = MutableStateFlow<ListenStatus?>(null)
+    val listenStatus: StateFlow<ListenStatus?> = _listenStatus.asStateFlow()
+
+    private class Reporter(songId: String, title: String?, artist: String?) {
+        var current = ListenStatus(
+            songId = songId,
+            progress = 0f,
+            phase = ListenStatus.Phase.Audio,
+            songTitle = title,
+            songArtist = artist,
+        )
+            private set
+
+        fun update(transform: (ListenStatus) -> ListenStatus) {
+            val next = transform(current)
+            current = next
+            AiLyrics._listenStatus.value = next
+            AiLyrics._listenProgress.value = next.progress.coerceIn(0f, 1f)
+        }
+
+        fun event(event: ListenStatus.Event) {
+            update { current ->
+                current.copy(events = (current.events + event).takeLast(32))
+            }
+        }
+
+        fun found(song: CanonicalSong, source: ListenStatus.Source) {
+            val event = ListenStatus.Event(
+                kind = ListenStatus.Event.Kind.Found,
+                title = song.title,
+                artist = song.artist,
+                source = source,
+                count = song.lines.size,
+            )
+            update { current ->
+                current.copy(
+                    foundTitle = song.title.ifBlank { current.foundTitle },
+                    foundArtist = song.artist.ifBlank { current.foundArtist },
+                    foundSource = source,
+                    foundLines = song.lines.size,
+                    events = (current.events + event).takeLast(32),
+                )
+            }
+        }
+    }
+
+    private fun clearLive() {
+        _listenProgress.value = null
+        _listenStatus.value = null
+    }
+
+    /** Ends the live progress of a run; the last failure (if any) stays for the page to show. */
+    fun clearLiveProgress() {
+        clearLive()
+    }
+
     /** Why the last listen did not produce lyrics, so the page can say it instead of staying silent. */
     data class Failure(val songId: String, val reason: Reason, val detail: String? = null) {
         enum class Reason { NoKey, UnsupportedProvider, NoAudio, NothingHeard, ProviderError, Offline }
@@ -72,7 +164,7 @@ object AiLyrics {
 
     /** The listener was stopped by hand: nothing is running any more, so progress and old errors are cleared. */
     fun clearProgress() {
-        _listenProgress.value = null
+        clearLive()
         _failure.value = null
     }
 
@@ -135,6 +227,13 @@ object AiLyrics {
         }
 
         // 2. no model heard the song: the video's own captions
+        clearLive()
+        val fallback = Reporter(
+            songId = mediaMetadata.id,
+            title = mediaMetadata.title.trim().takeIf { it.isNotBlank() },
+            artist = mediaMetadata.artists.joinToString { it.name }.trim().takeIf { it.isNotBlank() },
+        )
+        fallback.update { it.copy(progress = 0.05f, phase = ListenStatus.Phase.Captions) }
         val captions = captionsFor(mediaMetadata)
         val track = captions?.let(::chooseTrack)
         val cues = if (captions != null && track != null) VideoCaptionSource.cues(captions, track) else null
@@ -143,6 +242,8 @@ object AiLyrics {
             misses.put(key, System.currentTimeMillis())
             return@withContext null
         }
+        fallback.update { it.copy(progress = 0.5f, phase = ListenStatus.Phase.Captions) }
+        fallback.event(ListenStatus.Event(ListenStatus.Event.Kind.Captions, count = lines.size))
 
         // timed lyrics that already agree with the captions are not a mismatch, whatever the song is
         if (existing != null && !force) {
@@ -155,6 +256,7 @@ object AiLyrics {
         }
 
         val cleaned = cleanWithAi(context, lines)
+        fallback.update { it.copy(progress = 0.85f, phase = ListenStatus.Phase.Captions) }
         if (cleaned != null && cleaned.size == lines.size) {
             lines = lines.mapIndexed { index, line ->
                 val tidy = cleanLineText(cleaned[index])
@@ -168,6 +270,15 @@ object AiLyrics {
             return@withContext null
         }
         misses.remove(key)
+        fallback.update { current ->
+            val doneEvent = ListenStatus.Event(ListenStatus.Event.Kind.Done, count = lines.size)
+            current.copy(
+                progress = 1f,
+                phase = ListenStatus.Phase.Done,
+                writtenLines = lines.size,
+                events = (current.events + doneEvent).takeLast(32),
+            )
+        }
         LyricsWithProvider(lrc, ProviderName)
     }
 
@@ -280,15 +391,23 @@ object AiLyrics {
         val metadataLatin = metaText.any { it.isLetter() } && LyricsFinder.scriptFamily(metaText) == "latin"
         val expectedScript = if (vietnameseSong) "latin" else null
 
-        _listenProgress.value = 0f
+        val reporter = Reporter(
+            songId = mediaMetadata.id,
+            title = mediaMetadata.title.trim().takeIf { it.isNotBlank() },
+            artist = mediaMetadata.artists.joinToString { it.name }.trim().takeIf { it.isNotBlank() },
+        )
+        reporter.update { it.copy(progress = 0f, phase = ListenStatus.Phase.Audio) }
         // one folder per run, so a stopped run can clean up without touching a newer run for the same song
         val dir = File(File(context.cacheDir, "ai-lyrics"), "${mediaMetadata.id.hashCode()}-${System.nanoTime()}")
         var audioError: String? = null
         val chunks: List<AiLyricsAudio.Chunk> = try {
-            AiLyricsAudio.chunks(mediaMetadata, dir) { heard -> _listenProgress.value = heard * 0.35f }
+            AiLyricsAudio.chunks(mediaMetadata, dir) { heard ->
+                reporter.update { current ->
+                    current.copy(progress = heard.coerceIn(0f, 1f) * 0.35f, phase = ListenStatus.Phase.Audio)
+                }
+            }
         } catch (e: CancellationException) {
             runCatching { dir.deleteRecursively() }
-            _listenProgress.value = null
             throw e
         } catch (e: Exception) {
             audioError = e.message ?: e.javaClass.simpleName
@@ -296,10 +415,19 @@ object AiLyrics {
         }
         if (chunks.isEmpty()) {
             runCatching { dir.deleteRecursively() }
-            _listenProgress.value = null
+            clearLive()
             fail(mediaMetadata.id, Failure.Reason.NoAudio, audioError ?: "no audio samples decoded")
             return Listening.Unavailable
         }
+
+        reporter.update {
+            it.copy(
+                progress = 0.35f,
+                phase = ListenStatus.Phase.Transcribing,
+                totalSlices = chunks.size,
+            )
+        }
+        reporter.event(ListenStatus.Event(ListenStatus.Event.Kind.Audio, count = chunks.size))
 
         val heard = ArrayList<HeardWord>()
         var failed = 0
@@ -310,7 +438,15 @@ object AiLyrics {
         try {
             for ((index, chunk) in chunks.withIndex()) {
                 currentCoroutineContext().ensureActive()
-                _listenProgress.value = 0.35f + 0.5f * index / chunks.size
+                reporter.update {
+                    it.copy(
+                        progress = 0.35f + 0.5f * index / chunks.size,
+                        phase = ListenStatus.Phase.Transcribing,
+                        heardSlices = heardSlices,
+                        totalSlices = chunks.size,
+                        heardWords = heard.size,
+                    )
+                }
                 val bytes = runCatching { chunk.file.readBytes() }.getOrNull()
                 if (bytes == null) lastError = "không đọc được tệp đoạn nhạc"
                 var outcome = if (bytes == null) null else SpeechToText.transcribeOutcome(
@@ -383,10 +519,16 @@ object AiLyrics {
                     val end = (chunk.startMs + piece.endMs.coerceIn(0L, span)).coerceAtLeast(start + MinWordMs)
                     heard += HeardWord(text, start, end)
                 }
+                reporter.update {
+                    it.copy(
+                        heardSlices = heardSlices,
+                        totalSlices = chunks.size,
+                        heardWords = heard.size,
+                    )
+                }
             }
         } finally {
             runCatching { dir.deleteRecursively() }
-            _listenProgress.value = null
         }
 
         if (heard.size < MinHeardWords) {
@@ -401,6 +543,7 @@ object AiLyrics {
             } else {
                 fail(mediaMetadata.id, Failure.Reason.NothingHeard, detail)
             }
+            clearLive()
             return Listening.Unavailable
         }
         heard.sortBy { it.startMs }
@@ -437,24 +580,42 @@ object AiLyrics {
         }.filter { it.words.isNotEmpty() }
         if (heardLines.isEmpty()) {
             fail(mediaMetadata.id, Failure.Reason.NothingHeard, "nghe $heardSlices/${chunks.size} đoạn nhưng không gom được dòng")
+            clearLive()
             return Listening.Unavailable
         }
 
-        _listenProgress.value = 0.88f
-        val segments = try {
-            identifySegments(preferences, mediaMetadata, existing, heardLines)
-        } finally {
-            _listenProgress.value = null
+        reporter.update {
+            it.copy(
+                progress = 0.86f,
+                phase = ListenStatus.Phase.Identifying,
+                heardLines = heardLines.size,
+                heardWords = ordered.size,
+            )
         }
-        val finalLines = assembleLyrics(context, preferences, mediaMetadata, heardLines, segments)
+        reporter.event(ListenStatus.Event(ListenStatus.Event.Kind.Lines, count = heardLines.size))
+        val segments = identifySegments(preferences, mediaMetadata, existing, heardLines, reporter)
+        val finalLines = assembleLyrics(context, preferences, mediaMetadata, heardLines, segments, reporter)
         if (finalLines.isEmpty()) {
             fail(mediaMetadata.id, Failure.Reason.NothingHeard, "${heardLines.size} dòng nghe được nhưng không viết được lời")
+            clearLive()
             return Listening.Unavailable
         }
         val lrc = finalLines.mapNotNull { words -> if (words.isEmpty()) null else richLine(words) }.joinToString("\n")
         if (lrc.isBlank()) {
             fail(mediaMetadata.id, Failure.Reason.NothingHeard, "không tạo được dòng lời có mốc thời gian")
+            clearLive()
             return Listening.Unavailable
+        }
+        reporter.update { current ->
+            val doneEvent = ListenStatus.Event(ListenStatus.Event.Kind.Done, count = finalLines.size)
+            current.copy(
+                progress = 1f,
+                phase = ListenStatus.Phase.Done,
+                processedLines = heardLines.size,
+                totalLines = heardLines.size,
+                writtenLines = finalLines.size,
+                events = (current.events + doneEvent).takeLast(32),
+            )
         }
         _failure.value = null
         return Listening.Wrote(LyricsWithProvider(lrc, ProviderName))
@@ -468,13 +629,20 @@ object AiLyrics {
         mediaMetadata: MediaMetadata,
         existingLyrics: String?,
         lines: List<HeardLine>,
+        reporter: Reporter,
     ): List<SongSegment> {
         if (lines.isEmpty()) return emptyList()
+        reporter.update {
+            it.copy(
+                progress = maxOf(it.progress, 0.88f),
+                phase = ListenStatus.Phase.Identifying,
+            )
+        }
         val firstProbes = lines.take(ProbeLines).map { it.text }
-        var firstSong = findCanonical(preferences, mediaMetadata, firstProbes, tryTitle = true, existingLyrics = existingLyrics)
+        var firstSong = findCanonical(preferences, mediaMetadata, firstProbes, tryTitle = true, existingLyrics = existingLyrics, reporter = reporter)
         if (firstSong == null && lines.size > ProbeLines) {
             val moreProbes = lines.take(minOf(ProbeLines * 2, lines.size)).map { it.text }
-            firstSong = findCanonical(preferences, mediaMetadata, moreProbes, tryTitle = true, existingLyrics = existingLyrics)
+            firstSong = findCanonical(preferences, mediaMetadata, moreProbes, tryTitle = true, existingLyrics = existingLyrics, reporter = reporter)
         }
 
         val segments = ArrayList<SongSegment>()
@@ -488,7 +656,7 @@ object AiLyrics {
             // intro or noise still gets the song it really opens with
             while (scan + MixSwitchLines <= lines.size && lookups < MaxSegmentLookups) {
                 val probes = lines.subList(scan, minOf(scan + ProbeLines, lines.size)).map { it.text }
-                val song = findCanonical(preferences, mediaMetadata, probes, tryTitle = false, existingLyrics = null)
+                val song = findCanonical(preferences, mediaMetadata, probes, tryTitle = false, existingLyrics = null, reporter = reporter)
                 lookups++
                 identifiedFromLines += scan
                 if (song != null) {
@@ -527,7 +695,7 @@ object AiLyrics {
                 continue
             }
             val probes = lines.subList(scan, minOf(runEnd, scan + ProbeLines)).map { it.text }
-            val nextSong = findCanonical(preferences, mediaMetadata, probes, tryTitle = false, existingLyrics = null)
+            val nextSong = findCanonical(preferences, mediaMetadata, probes, tryTitle = false, existingLyrics = null, reporter = reporter)
             lookups++
             identifiedFromLines += scan
             val previous = current
@@ -559,6 +727,7 @@ object AiLyrics {
         probes: List<String>,
         tryTitle: Boolean,
         existingLyrics: String?,
+        reporter: Reporter,
     ): CanonicalSong? {
         val usable = probes.map { cleanLineText(it) }.filter { it.isNotBlank() }.take(ProbeLines)
             .ifEmpty { probes.map { it.trim() }.filter { it.isNotBlank() }.take(ProbeLines) }
@@ -570,13 +739,30 @@ object AiLyrics {
         // A cleaned title that matches a found song exactly is trusted even when the transcriber misheard many lines:
         // the title is a stronger signal than the speech, and dropping a correct original was how misheard words won.
         if (tryTitle) {
+            reporter.update {
+                it.copy(
+                    phase = ListenStatus.Phase.Identifying,
+                    searchTitle = title.trim().takeIf { value -> value.isNotBlank() },
+                    searchArtist = artist.trim().takeIf { value -> value.isNotBlank() },
+                )
+            }
             val fromLibrary = LyricsFinder.fromProviderLyrics(existingLyrics, title, artist)
             // fromProviderLyrics carries the requested title, so a title check against it would always pass; only
             // the words themselves can tell whether the saved lyrics are the song that is actually playing
-            if (fromLibrary != null && LyricsFinder.probeScore(fromLibrary, usable) >= CanonicalProbeMatch) return fromLibrary
+            if (fromLibrary != null && LyricsFinder.probeScore(fromLibrary, usable) >= CanonicalProbeMatch) {
+                reporter.found(fromLibrary, ListenStatus.Source.Saved)
+                return fromLibrary
+            }
+            reporter.event(ListenStatus.Event(ListenStatus.Event.Kind.LookupTitle, title = title, artist = artist))
             val byTitle = LyricsFinder.searchByTitle(title, artist, mediaMetadata.duration)
-            byTitle.firstOrNull { LyricsFinder.titleMatches(it, title) && it.lines.size >= 2 }?.let { return it }
-            bestCanonical(byTitle, usable)?.let { return it }
+            byTitle.firstOrNull { LyricsFinder.titleMatches(it, title) && it.lines.size >= 2 }?.let { song ->
+                reporter.found(song, ListenStatus.Source.Lrclib)
+                return song
+            }
+            bestCanonical(byTitle, usable)?.let { song ->
+                reporter.found(song, ListenStatus.Source.Lrclib)
+                return song
+            }
         }
 
         // 2. the chat model names the original song from the heard lines, then its official words are looked up by
@@ -586,6 +772,14 @@ object AiLyrics {
         if (provider.isAi) {
             val apiKey = preferences[OpenRouterApiKey].orEmpty()
             if (TranslationProviders.hasKeyFor(providerId, apiKey, preferences[DeeplApiKey].orEmpty())) {
+                reporter.update {
+                    it.copy(
+                        phase = ListenStatus.Phase.Identifying,
+                        searchTitle = null,
+                        searchArtist = null,
+                    )
+                }
+                reporter.event(ListenStatus.Event(ListenStatus.Event.Kind.LookupPhrase))
                 val baseUrl = TranslationProviders.chatUrl(providerId, preferences[OpenRouterBaseUrlKey].orEmpty())
                 val model = preferences[OpenRouterModelKey].orEmpty().ifBlank { provider.defaultModel }
                 val identified = LyricsFinder.identifyByPhrase(
@@ -599,9 +793,18 @@ object AiLyrics {
                     durationSec = mediaMetadata.duration,
                 )
                 // identifyByPhrase only returns a song whose words were checked against the heard lines
-                if (identified != null) return identified
+                if (identified != null) {
+                    reporter.found(identified, ListenStatus.Source.Ai)
+                    return identified
+                }
             }
         }
+        reporter.event(
+            ListenStatus.Event(
+                kind = ListenStatus.Event.Kind.NotFound,
+                title = if (tryTitle) title.trim().takeIf { it.isNotBlank() } else null,
+            ),
+        )
         return null
     }
 
@@ -627,8 +830,32 @@ object AiLyrics {
         mediaMetadata: MediaMetadata,
         heardLines: List<HeardLine>,
         segments: List<SongSegment>,
+        reporter: Reporter,
     ): List<List<HeardWord>> {
         val out = ArrayList<List<HeardWord>>()
+        val total = heardLines.size
+        reporter.update {
+            it.copy(
+                progress = maxOf(it.progress, 0.9f),
+                phase = ListenStatus.Phase.Writing,
+                processedLines = 0,
+                totalLines = total,
+                writtenLines = 0,
+            )
+        }
+        fun reportProgress(processed: Int, phase: ListenStatus.Phase) {
+            val clamped = processed.coerceIn(0, total)
+            val fraction = if (total == 0) 1f else clamped.toFloat() / total
+            reporter.update { current ->
+                current.copy(
+                    progress = 0.9f + 0.09f * fraction,
+                    phase = phase,
+                    processedLines = clamped,
+                    totalLines = total,
+                    writtenLines = out.size,
+                )
+            }
+        }
         val ordered = segments.ifEmpty { listOf(SongSegment(0, null)) }
         for ((index, segment) in ordered.withIndex()) {
             val start = segment.fromLine.coerceIn(0, heardLines.size)
@@ -637,14 +864,39 @@ object AiLyrics {
             val slice = heardLines.subList(start, end)
             val song = segment.song
             if (song != null) {
+                reporter.update {
+                    it.copy(
+                        phase = ListenStatus.Phase.Writing,
+                        searchTitle = song.title.trim().takeIf { value -> value.isNotBlank() } ?: it.searchTitle,
+                        searchArtist = song.artist.trim().takeIf { value -> value.isNotBlank() } ?: it.searchArtist,
+                    )
+                }
                 val aligned = LyricsFinder.alignSection(song, slice)
                 if (aligned != null && aligned.isNotEmpty()) {
                     out += aligned
+                    reporter.event(
+                        ListenStatus.Event(
+                            kind = ListenStatus.Event.Kind.Align,
+                            title = song.title,
+                            artist = song.artist,
+                            count = aligned.size,
+                        ),
+                    )
+                    reportProgress(end, ListenStatus.Phase.Writing)
                     continue
                 }
             }
             val texts = slice.map { cleanLineText(it.text) }
-            val repaired = repairWithAi(context, preferences, mediaMetadata, texts, allowSearch = true)
+            val repaired = repairWithAi(
+                context = context,
+                preferences = preferences,
+                mediaMetadata = mediaMetadata,
+                heardTexts = texts,
+                allowSearch = true,
+                onProgress = { done, _ ->
+                    reportProgress(start + done, ListenStatus.Phase.Repairing)
+                },
+            )
             val chosen = repaired?.takeIf { it.size == texts.size } ?: texts
             for (i in slice.indices) {
                 val lineText = cleanLineText(chosen[i])
@@ -658,8 +910,20 @@ object AiLyrics {
                 }
                 if (words.isNotEmpty()) out += words
             }
+            reportProgress(end, ListenStatus.Phase.Writing)
         }
-        return LyricsFinder.refineTiming(out)
+        // a repair answer can still come back as one long merged row; split only rows far beyond a lyric line so a
+        // normal long official line keeps its own break
+        val readable = ArrayList<List<HeardWord>>(out.size)
+        for (line in out) {
+            val chars = line.sumOf { it.text.length + 1 }
+            if (line.size > MaxLineWords * 2 || chars > MaxLyricLineChars * 2) {
+                readable += splitPhrase(line)
+            } else {
+                readable += line
+            }
+        }
+        return LyricsFinder.refineTiming(readable)
     }
 
     // puts corrected words on the heard line's own clock: the same word count keeps the exact heard times, any other
@@ -839,7 +1103,9 @@ object AiLyrics {
             text.contains("invalid api key") || text.contains("api key not valid") ||
             text.contains("model_not_found") || text.contains("model not found") ||
             text.contains("permission") || text.contains("blocked") ||
-            text.contains("requests per day") || text.contains("rpd")
+            text.contains("requests per day") || text.contains("rpd") ||
+            text.contains("rate limit") || text.contains("rate_limit") || text.contains("429") ||
+            text.contains("quota")
     }
 
 
@@ -860,30 +1126,123 @@ object AiLyrics {
         .filter { it.length >= 2 }
         .toSet()
 
-    // words folded into lines at the pauses between them, with a maximum length so a long breathless run still breaks
+    // Words are first cut into phrases at the pauses and punctuation the singer left, then phrases are packed into
+    // lines. A line never splits a phrase at the character limit: when a phrase is too long for one line, the break
+    // moves to its largest pause or punctuation mark, so a word like "chưa" is not left at the end of a line with
+    // "hề" starting the next one.
     private fun groupLines(words: List<HeardWord>): List<List<HeardWord>> {
-        val lines = ArrayList<MutableList<HeardWord>>()
-        var current = ArrayList<HeardWord>()
+        if (words.isEmpty()) return emptyList()
+        val phrases = ArrayList<MutableList<HeardWord>>()
+        var phrase = ArrayList<HeardWord>()
         for (word in words) {
-            val last = current.lastOrNull()
-            val gap = if (last == null) 0L else word.startMs - last.endMs
-            val length = current.sumOf { it.text.length + 1 }
-            val breakLine = last != null && (
-                gap > LineGapMs ||
-                    length + word.text.length > MaxLyricLineChars ||
-                    current.size >= MaxLineWords ||
-                    // a mashup can switch language mid-phrase; a line never mixes two writing systems
-                    LyricsFinder.scriptFamily(word.text) != LyricsFinder.scriptFamily(last.text) ||
-                    (last.text.endsSentence() && current.size >= MinLineWords)
-                )
-            if (breakLine) {
+            val last = phrase.lastOrNull()
+            if (last != null) {
+                val gap = word.startMs - last.endMs
+                val languageChange = LyricsFinder.scriptFamily(word.text) != LyricsFinder.scriptFamily(last.text) ||
+                    languageSwitch(phrase, word)
+                val breakPhrase = gap > LineGapMs ||
+                    languageChange ||
+                    last.text.endsSentence() ||
+                    (last.text.endsClause() && phrase.size >= MinLineWords)
+                if (breakPhrase) {
+                    phrases += phrase
+                    phrase = ArrayList()
+                }
+            }
+            phrase += word
+        }
+        if (phrase.isNotEmpty()) phrases += phrase
+
+        val lines = ArrayList<List<HeardWord>>()
+        var current = ArrayList<HeardWord>()
+        var length = 0
+        fun flush() {
+            if (current.isNotEmpty()) {
                 lines += current
                 current = ArrayList()
+                length = 0
             }
-            current += word
         }
-        if (current.isNotEmpty()) lines += current
+        for (part in phrases) {
+            val partLength = part.sumOf { it.text.length + 1 }
+            if (current.isNotEmpty()) {
+                val previous = current.last()
+                val gap = part.first().startMs - previous.endMs
+                val languageChange =
+                    LyricsFinder.scriptFamily(part.first().text) != LyricsFinder.scriptFamily(previous.text) ||
+                        languageSwitch(current, part.first())
+                if (gap > LineGapMs || languageChange) flush()
+            }
+            if (part.size > MaxLineWords || partLength > MaxLyricLineChars) {
+                flush()
+                lines += splitPhrase(part)
+                continue
+            }
+            if (current.isNotEmpty() &&
+                (current.size + part.size > MaxLineWords || length + partLength > MaxLyricLineChars)
+            ) {
+                flush()
+            }
+            current += part
+            length += partLength
+            if (part.last().text.endsSentence()) flush()
+        }
+        flush()
         return lines
+    }
+
+    // a Vietnamese line and an English line both use the Latin alphabet, so the script alone cannot see the switch
+    // inside a mashup; a marked Vietnamese word next to an English one can
+    private fun languageSwitch(line: List<HeardWord>, next: HeardWord): Boolean {
+        if (line.isEmpty()) return false
+        val nextVietnamese = LyricsFinder.looksVietnamese(next.text)
+        val lineVietnamese = line.any { LyricsFinder.looksVietnamese(it.text) }
+        if (nextVietnamese == lineVietnamese) return false
+        val recent = line.takeLast(4)
+            .flatMap { it.text.lowercase(Locale.ROOT).split(Regex("[^\\p{L}']+")) }
+            .filter { it.isNotBlank() }
+            .toSet()
+        return if (nextVietnamese) recent.any { it in EnglishWords } else recent.any { it in VietnameseWords }
+    }
+
+    // one phrase too long for a line is cut at the best pause inside the allowed span, never at the raw character
+    // limit, so a short gap in the middle of a phrase does not become a line break
+    private fun splitPhrase(phrase: List<HeardWord>): List<List<HeardWord>> {
+        val parts = ArrayList<List<HeardWord>>()
+        var start = 0
+        while (start < phrase.size) {
+            var end = start
+            var length = 0
+            while (end < phrase.size && end - start < MaxLineWords) {
+                val added = phrase[end].text.length + 1
+                if (end > start && length + added > MaxLyricLineChars) break
+                length += added
+                end++
+            }
+            if (end == start) end++
+            if (end < phrase.size && end > start + 1) {
+                var best = end
+                var bestScore = 0L
+                val from = maxOf(start + 1, minOf(start + MinLineWords, end - 1))
+                for (i in from until end) {
+                    val gap = phrase[i].startMs - phrase[i - 1].endMs
+                    val punctuation = when {
+                        phrase[i - 1].text.endsSentence() -> 20_000L
+                        phrase[i - 1].text.endsClause() -> 10_000L
+                        else -> 0L
+                    }
+                    val score = punctuation + gap
+                    if (score > bestScore) {
+                        bestScore = score
+                        best = i
+                    }
+                }
+                end = best
+            }
+            parts += phrase.subList(start, end)
+            start = end
+        }
+        return parts
     }
 
     private fun stamp(open: Char, ms: Long): String {
@@ -901,6 +1260,8 @@ object AiLyrics {
     }
 
     private fun String.endsSentence(): Boolean = lastOrNull() in setOf('.', '!', '?', '…', '。', '！', '？')
+
+    private fun String.endsClause(): Boolean = lastOrNull() in setOf(',', ';', ':', '，', '；', '：')
 
     private fun linesFromCues(cues: List<CaptionCue>): List<TimedLine> {
         val merged = ArrayList<TimedLine>(cues.size)
@@ -993,6 +1354,7 @@ object AiLyrics {
         mediaMetadata: MediaMetadata,
         heardTexts: List<String>,
         allowSearch: Boolean,
+        onProgress: ((processed: Int, total: Int) -> Unit)? = null,
     ): List<String>? {
         if (heardTexts.isEmpty()) return null
         val providerId = preferences[AiProviderKey] ?: "OpenRouter"
@@ -1008,6 +1370,7 @@ object AiLyrics {
         var repairedAny = false
         var index = 0
         var calls = 0
+        onProgress?.invoke(0, heardTexts.size)
         while (index < heardTexts.size && calls < MaxRepairCalls) {
             val chunk = heardTexts.subList(index, minOf(index + RepairChunk, heardTexts.size))
             val answer = askRepair(chunk, mediaMetadata, apiKey, baseUrl, model, search = canSearch && calls == 0)
@@ -1021,6 +1384,7 @@ object AiLyrics {
             }
             index += chunk.size
             calls++
+            onProgress?.invoke(index.coerceAtMost(heardTexts.size), heardTexts.size)
         }
         return out.takeIf { repairedAny && it.size == heardTexts.size }
     }
@@ -1058,7 +1422,9 @@ object AiLyrics {
         if (a == b) return true
         val small = min(a.size, b.size)
         val large = max(a.size, b.size)
-        if (large > small * 3 + 2) return false
+        // a line that grew far beyond the heard one is the model merging the next line into it, not repairing it
+        if (large > small * 2 + 2) return false
+        if (fixed.count { it in ".!?…" } > heard.count { it in ".!?…" } + 1) return false
         val common = a.toSet().intersect(b.toSet()).size
         return common * 5 >= small * 2
     }
@@ -1246,6 +1612,19 @@ object AiLyrics {
         "sound", "noise", "cheering", "audience", "nhạc", "vỗ tay", "im lặng",
     )
     private val AttachedPunctuation = setOf(',', '.', ';', ':', '!', '?', '…', ')', ']', '}', '”', '’', '%')
+
+    // words that make the language of a sung phrase clear when a mashup switches between English and Vietnamese
+    // without changing the alphabet
+    private val EnglishWords = setOf(
+        "baby", "please", "don't", "dont", "hold", "touch", "me", "you", "love", "yeah", "oh", "the", "and",
+        "my", "your", "we", "she", "he", "it", "is", "are", "go", "down", "night", "day", "girl", "boy",
+        "no", "not", "can't", "cant", "won't", "wont", "let", "all",
+    )
+    private val VietnameseWords = setOf(
+        "anh", "em", "mình", "người", "yêu", "nhớ", "quên", "được", "chưa", "vẫn", "còn", "sao", "này", "đó",
+        "thì", "mà", "cho", "khi", "trong", "lòng", "tôi", "bạn", "về", "với", "đã", "đang", "sẽ", "như",
+        "vào", "ra", "đi",
+    )
 
     private const val MinLines = 2
     private const val MaxLines = 900

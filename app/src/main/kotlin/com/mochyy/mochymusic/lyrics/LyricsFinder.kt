@@ -54,6 +54,8 @@ internal object LyricsFinder {
     private const val ReuseThreshold = 0.78f
     // a word is never shorter than this, so a word timed line always sweeps
     private const val MinWordMs = 60L
+    private const val MatchGapOpen = 120
+    private const val MaxAlignCells = 8_000_000L
 
     private val AllowedPunct = charArrayOf(
         '.', ',', '!', '?', '\'', '"', '’', '‘', '“', '”', '…', '-', '–', '—', ':', ';', '/', '&', '(', ')',
@@ -159,6 +161,7 @@ internal object LyricsFinder {
     private val NumberedPrefix = Regex("""^\s*(?:part|phần|phan|track|vol\.?|volume|ep\.?|#)\s*\d{1,3}\s*[-–—:.|]?\s*""", RegexOption.IGNORE_CASE)
     private val SongNamePrefix = Regex("""(?:song\s*name|tên\s*bài|ten\s*bai|bài\s*hát|bai\s*hat)\s*[:：]\s*""", RegexOption.IGNORE_CASE)
     private val BracketGroup = Regex("""[\[\(\{]([^\]\)\}]{1,90})[\]\)\}]""")
+    private val VersionNote = Regex("""(?i)\b(remix|mix|version|live|cover|acoustic|instrumental|karaoke|mashup|edit|bootleg|nightcore|sped\s*up|slowed|reverb|extended|radio|prod)\b""")
     private val TitleSeparator = Regex("""\s*[|»•]+\s*|\s+//+\s+|\s+[–—]\s+|\s+-\s+""")
     private val VietnameseMark = Regex("""[ăâđêôơưĂÂĐÊÔƠƯàảãáạằẳẵắặầẩẫấậèẻẽéẹềểễếệìỉĩíịòỏõóọồổỗốộờởỡớợùủũúụừửữứựỳỷỹýỵ]""")
 
@@ -184,7 +187,17 @@ internal object LyricsFinder {
 
         add(base)
         for (piece in base.split(TitleSeparator)) add(piece)
-        for (match in BracketGroup.findAll(base)) add(match.groupValues[1])
+        // a remix/version note in brackets names the version, not the song; the bare title still has to be tried
+        val withoutBrackets = BracketGroup.replace(base, " ").trim()
+        if (withoutBrackets.isNotBlank() && withoutBrackets != base) {
+            add(withoutBrackets)
+            for (piece in withoutBrackets.split(TitleSeparator)) add(piece)
+        }
+        for (match in BracketGroup.findAll(base)) {
+            val inner = match.groupValues[1]
+            // a version note names the edit (remix, live, cover), not another song title to search for
+            if (!VersionNote.containsMatchIn(inner)) add(inner)
+        }
         SongNamePrefix.find(base)?.let { add(base.substring(it.range.last + 1)) }
         // the artist is often repeated at the front of a video title, so the rest of it is also worth a try
         val artistName = tidyText(artist)
@@ -391,12 +404,22 @@ internal object LyricsFinder {
         val cacheKey = "$cleanTitle|${artist.trim()}|$durationSec"
         titleCache.get(cacheKey)?.let { return it }
         val scored = LinkedHashMap<String, Pair<CanonicalSong, Float>>()
+        val artistName = artist.trim()
         for (candidate in titleCandidates(title, artist).take(4)) {
-            val byTitle = lrclibSearch(mapOf("track_name" to candidate, "artist_name" to artist.trim()))
-            var found = byTitle
-            if (found.isEmpty()) found = lrclibSearch(mapOf("track_name" to candidate))
-            if (found.isEmpty() && artist.isNotBlank()) {
-                found = lrclibSearch(mapOf("q" to "$candidate ${artist.trim()}".trim()))
+            // the artist on a video or upload is often the remix channel, not the original singer: when the artist
+            // query only finds a renamed version (or nothing), also look the bare title up so the original is found
+            var found = if (artistName.isNotBlank()) {
+                lrclibSearch(mapOf("track_name" to candidate, "artist_name" to artistName))
+            } else {
+                emptyList()
+            }
+            val exact = found.any { normToken(it.title) == normToken(candidate) }
+            if (!exact) {
+                val byTitleOnly = lrclibSearch(mapOf("track_name" to candidate))
+                if (byTitleOnly.isNotEmpty()) found = found + byTitleOnly
+            }
+            if (found.isEmpty() && artistName.isNotBlank()) {
+                found = lrclibSearch(mapOf("q" to "$candidate $artistName".trim()))
             }
             for (song in found) {
                 val key = "${song.title.lowercase(Locale.ROOT)}|${song.artist.lowercase(Locale.ROOT)}|${song.lines.firstOrNull().orEmpty()}"
@@ -405,8 +428,6 @@ internal object LyricsFinder {
                 val old = scored[key]
                 if (old == null || score > old.second) scored[key] = song to score
             }
-            // a strong title match is enough; no need to keep asking with the messier candidates
-            if (scored.values.any { it.second >= 2f }) break
         }
         val ranked = scored.values
             .filter { it.second > 0.6f }
@@ -517,11 +538,10 @@ internal object LyricsFinder {
             ) return best
         }
 
-        // 2. no lyrics source has the words: only a model that can actually search the web is allowed to write
-        // them down, and the written words must match at least two heard lines and most of the probe lines. Without
-        // web search (Groq and other plain chat providers) a model asked for official lyrics invents them, which is
-        // worse than keeping the heard words, so that fallback is skipped
-        if (!webSearch) return null
+        // 2. no lyrics source has the words: ask the model for the official words even without web search. A model
+        // that knows the song can still give the real line breaks, and the answer is checked against the recording
+        // just as strictly as a searched one: the words must match most of the heard lines, and alignSection only
+        // uses the lines that match, so a made-up verse never replaces what was heard.
         val modelSong = askOfficialLyrics(
             probes = probes,
             titleHint = named?.first ?: titleHint,
@@ -531,7 +551,9 @@ internal object LyricsFinder {
             model = model,
             webSearch = webSearch,
         ) ?: return null
-        val needed = min(2, probes.size)
+        // without a live search a made-up copy is more likely, so it must match three heard lines (or all of them
+        // when the stretch is shorter than that) instead of the looser two-line bar used for a searched answer
+        val needed = if (webSearch) min(2, probes.size) else min(3, probes.size)
         return modelSong.takeIf {
             it.lines.size >= 2 && probeMatches(it, probes) >= needed && probeScore(it, probes) >= 0.6f
         }
@@ -561,7 +583,8 @@ internal object LyricsFinder {
             appendLine("Các dòng đã nghe:")
             probes.forEach { appendLine(it) }
         }.trim()
-        val raw = complete(system, user, apiKey, baseUrl, model, maxTokens = 220, webSearch = webSearch) ?: return null
+        val raw = complete(system, user, apiKey, baseUrl, model, maxTokens = 220, webSearch = webSearch)
+        if (raw == null) return null
         val json = jsonObject(raw) ?: return null
         if (!json.optBoolean("found", true)) return null
         val title = json.optString("title").trim().takeIf { it.isNotBlank() && it != "null" }.orEmpty()
@@ -595,7 +618,8 @@ internal object LyricsFinder {
             appendLine("Các dòng đã nghe:")
             probes.forEach { appendLine(it) }
         }.trim()
-        val raw = complete(system, user, apiKey, baseUrl, model, maxTokens = 3_000, webSearch = webSearch) ?: return null
+        val raw = complete(system, user, apiKey, baseUrl, model, maxTokens = 3_000, webSearch = webSearch)
+        if (raw == null) return null
         val json = jsonObject(raw) ?: return null
         if (!json.optBoolean("found", true)) return null
         val title = json.optString("title").trim().takeIf { it.isNotBlank() && it != "null" }.orEmpty()
@@ -645,308 +669,435 @@ internal object LyricsFinder {
     // ---------------------------------------------------------------------------------------------------------------
 
     /**
-     * Maps the official lines onto the recording's own line spans, in the recording's own order and with the official
-     * line breaks.
+     * Maps the official lines onto the recording's own clock and line breaks.
      *
-     * A line that was only partly caught is folded into the line it belongs to; a line of the official version that
-     * sits between two sung lines and had enough time to be sung is put back with interpolated timing, so a verse the
-     * transcriber misheard is not simply dropped; a heard line that matches nothing is kept with its own heard words
-     * rather than thrown away, so a remix lyric no source has is not lost. When too little of the section matches,
-     * null is returned and the caller keeps the heard words instead.
+     * The heard words are aligned to the official words as one ordered stream, not one heard line at a time. That is
+     * what a sung line needs: the transcriber often breaks one official line into several short rows, or lets one row
+     * run into the next, and its words are frequently misheard. The weighted alignment still finds the official lines
+     * through the words it did hear, so a misheard stretch is written with the official words and keeps the official
+     * line breaks instead of leaving raw transcription rows between them. A line is used only when enough of its words
+     * were actually heard, so a version that cuts a verse does not get that verse invented.
      */
     fun alignSection(song: CanonicalSong, heard: List<HeardLine>): List<List<HeardWord>>? {
         val canon = song.lines
         if (heard.isEmpty() || canon.isEmpty()) return null
-        val n = heard.size
-        val m = canon.size
-        val scores = Array(n) { i -> FloatArray(m) { j -> lineScore(heard[i].text, canon[j]) } }
 
-        // weighted longest common subsequence over line pairs: a canonical line and a heard line can pair once, both
-        // sides may be skipped, and the order of the official lines is never changed
-        val dp = Array(n + 1) { FloatArray(m + 1) }
-        val trace = Array(n + 1) { ByteArray(m + 1) }
-        for (i in 1..n) {
-            for (j in 1..m) {
-                var best = dp[i - 1][j]
-                var choice: Byte = 1 // skip heard line
-                if (dp[i][j - 1] > best) {
-                    best = dp[i][j - 1]
-                    choice = 2 // skip canonical line
+        val canonWords = ArrayList<AlignCanonWord>()
+        val lineFrom = IntArray(canon.size)
+        val lineTo = IntArray(canon.size)
+        for (li in canon.indices) {
+            lineFrom[li] = canonWords.size
+            val parts = canon[li].split(Regex("\\s+")).filter { it.isNotBlank() }
+            for (part in parts) {
+                val norm = normToken(part)
+                if (norm.isEmpty()) continue
+                canonWords += AlignCanonWord(li, part, norm)
+            }
+            lineTo[li] = canonWords.size
+        }
+        if (canonWords.isEmpty()) return null
+
+        val heardWords = ArrayList<AlignHeardWord>()
+        for (li in heard.indices) {
+            for (word in heard[li].words) {
+                val norm = normToken(word.text)
+                if (norm.isEmpty()) continue
+                heardWords += AlignHeardWord(li, word, norm)
+            }
+        }
+        if (heardWords.isEmpty()) return null
+
+        val n = canonWords.size
+        val m = heardWords.size
+        // the traceback is a byte per state per cell; a pathological hour long song is better left to the heard words
+        if (n.toLong() * m > MaxAlignCells) return null
+
+        // words repeat across a song, so similarity is worked out once per distinct pair instead of once per cell
+        val canonVocab = ArrayList<String>()
+        val canonIds = HashMap<String, Int>()
+        val canonTokenId = IntArray(n)
+        for (i in 0 until n) {
+            val token = canonWords[i].norm
+            val id = canonIds[token] ?: canonVocab.size.also {
+                canonIds[token] = it
+                canonVocab += token
+            }
+            canonTokenId[i] = id
+        }
+        val heardVocab = ArrayList<String>()
+        val heardIds = HashMap<String, Int>()
+        val heardTokenId = IntArray(m)
+        for (j in 0 until m) {
+            val token = heardWords[j].norm
+            val id = heardIds[token] ?: heardVocab.size.also {
+                heardIds[token] = it
+                heardVocab += token
+            }
+            heardTokenId[j] = id
+        }
+        val hSize = heardVocab.size
+        val scores = IntArray(canonVocab.size * hSize)
+        for (ci in canonVocab.indices) {
+            val a = canonVocab[ci]
+            val base = ci * hSize
+            for (hi in 0 until hSize) {
+                val b = heardVocab[hi]
+                val similarity = tokenSimilarity(a, b)
+                if (similarity > 0f) {
+                    scores[base + hi] = (similarity * 1000f).toInt() + minOf(maxOf(a.length, b.length), 10) * 20
                 }
-                val score = scores[i - 1][j - 1]
-                if (score >= MatchThreshold) {
-                    val matched = dp[i - 1][j - 1] + score
-                    if (matched > best) {
-                        best = matched
+            }
+        }
+
+        // weighted longest common subsequence of the two word streams. A skipped word costs nothing except when a gap
+        // is opened after matching, which keeps the alignment on one contiguous stretch of the song instead of jumping
+        // to a repeated chorus far away just because its words are identical.
+        val cols = m + 1
+        val size = (n + 1) * cols
+        val traceMatch = ByteArray(size)
+        val traceSkipCanon = ByteArray(size)
+        val traceSkipHeard = ByteArray(size)
+        val neg = Int.MIN_VALUE / 4
+        var prevMatch = IntArray(cols)
+        var prevSkipCanon = IntArray(cols)
+        var prevSkipHeard = IntArray(cols)
+        var curMatch = IntArray(cols)
+        var curSkipCanon = IntArray(cols)
+        var curSkipHeard = IntArray(cols)
+        prevMatch.fill(neg)
+        prevSkipCanon.fill(neg)
+        prevSkipHeard.fill(neg)
+        prevMatch[0] = 0
+        for (j in 1..m) {
+            // heard words before the first match are a leading skip, not a broken run of the song
+            prevSkipHeard[j] = 0
+            traceSkipHeard[j] = 1
+        }
+        for (i in 1..n) {
+            curMatch.fill(neg)
+            curSkipCanon.fill(neg)
+            curSkipHeard.fill(neg)
+            val row = i * cols
+            // official words before the first match are a leading skip too
+            curSkipCanon[0] = 0
+            traceSkipCanon[row] = 1
+            val scoreBase = canonTokenId[i - 1] * hSize
+            for (j in 1..m) {
+                // skip this official word: stay in a gap, or open one from a matched pair
+                var best = prevSkipCanon[j]
+                var choice = 1
+                if (prevMatch[j] > neg / 2) {
+                    val value = prevMatch[j] - MatchGapOpen
+                    if (value > best) {
+                        best = value
+                        choice = 2
+                    }
+                }
+                if (prevSkipHeard[j] > neg / 2) {
+                    val value = prevSkipHeard[j] - MatchGapOpen
+                    if (value > best) {
+                        best = value
                         choice = 3
                     }
                 }
-                dp[i][j] = best
-                trace[i][j] = choice
+                curSkipCanon[j] = best
+                traceSkipCanon[row + j] = choice.toByte()
+
+                // skip this heard word, which is a misheard extra, a repeated syllable or noise
+                best = curSkipHeard[j - 1]
+                choice = 1
+                if (curMatch[j - 1] > neg / 2) {
+                    val value = curMatch[j - 1] - MatchGapOpen
+                    if (value > best) {
+                        best = value
+                        choice = 2
+                    }
+                }
+                if (curSkipCanon[j - 1] > neg / 2) {
+                    val value = curSkipCanon[j - 1] - MatchGapOpen
+                    if (value > best) {
+                        best = value
+                        choice = 3
+                    }
+                }
+                curSkipHeard[j] = best
+                traceSkipHeard[row + j] = choice.toByte()
+
+                // the two words are the same, or close enough to be the same word heard badly
+                val score = scores[scoreBase + heardTokenId[j - 1]]
+                if (score > 0) {
+                    var before = prevMatch[j - 1]
+                    choice = 1
+                    if (prevSkipCanon[j - 1] > before) {
+                        before = prevSkipCanon[j - 1]
+                        choice = 2
+                    }
+                    if (prevSkipHeard[j - 1] > before) {
+                        before = prevSkipHeard[j - 1]
+                        choice = 3
+                    }
+                    if (before > neg / 2) {
+                        curMatch[j] = before + score
+                        traceMatch[row + j] = choice.toByte()
+                    }
+                }
             }
+            val swap = prevMatch
+            prevMatch = curMatch
+            curMatch = swap
+            val swapCanon = prevSkipCanon
+            prevSkipCanon = curSkipCanon
+            curSkipCanon = swapCanon
+            val swapHeard = prevSkipHeard
+            prevSkipHeard = curSkipHeard
+            curSkipHeard = swapHeard
         }
+
         val match = IntArray(n) { -1 }
+        var state = when {
+            prevMatch[m] >= prevSkipCanon[m] && prevMatch[m] >= prevSkipHeard[m] -> 1
+            prevSkipCanon[m] >= prevSkipHeard[m] -> 2
+            else -> 3
+        }
         var i = n
         var j = m
-        while (i > 0 && j > 0) {
-            when (trace[i][j].toInt()) {
-                3 -> {
+        while (i > 0 || j > 0) {
+            val at = i * cols + j
+            when (state) {
+                1 -> {
+                    if (i <= 0 || j <= 0) break
                     match[i - 1] = j - 1
+                    val choice = traceMatch[at].toInt()
                     i--
                     j--
-                }
-                1 -> i--
-                else -> j--
-            }
-        }
-        var matchedCount = match.count { it >= 0 }
-
-        // a pause inside one official line can make the transcriber answer it as two heard lines: if a neighbouring
-        // unmatched fragment is made of words from that same official line, fold it into the line instead of leaving
-        // a duplicate or a stray extra row
-        if (matchedCount > 0) {
-            for (k in 0 until n) {
-                if (match[k] >= 0) continue
-                val tokens = normTokens(heard[k].text)
-                if (tokens.size < 2) continue
-                val prev = (k - 1 downTo max(0, k - 2)).firstOrNull { match[it] >= 0 }
-                val next = ((k + 1)..min(n - 1, k + 2)).firstOrNull { match[it] >= 0 }
-                val prevIndex = prev?.let { match[it] }
-                val nextIndex = next?.let { match[it] }
-                val prevScore = if (prev != null && prevIndex != null &&
-                    heard[k].startMs - heard[prev].endMs <= 1_600L
-                ) coverageInLine(heard[k].text, canon[prevIndex]) else 0f
-                val nextScore = if (next != null && nextIndex != null &&
-                    heard[next].startMs - heard[k].endMs <= 1_600L
-                ) coverageInLine(heard[k].text, canon[nextIndex!!]) else 0f
-                if (prevScore >= 0.6f && prevScore >= nextScore) {
-                    match[k] = prevIndex!!
-                } else if (nextScore >= 0.6f) {
-                    match[k] = nextIndex!!
-                }
-            }
-            matchedCount = match.count { it >= 0 }
-        }
-
-        // a chorus repeated in a remix beyond the official copy already used: reuse the same official line only on a
-        // strong match, preferring the next official line so the section keeps moving forward
-        if (matchedCount >= 2) {
-            var cursor = -1
-            for (k in 0 until n) {
-                val known = match[k]
-                if (known >= 0) {
-                    cursor = max(cursor, known)
-                    continue
-                }
-                if (normTokens(heard[k].text).size < 3) continue
-                var forwardJ = -1
-                var forwardScore = ReuseThreshold
-                for (c in (cursor + 1) until m) {
-                    if (scores[k][c] > forwardScore) {
-                        forwardScore = scores[k][c]
-                        forwardJ = c
+                    state = when (choice) {
+                        2 -> 2
+                        3 -> 3
+                        else -> 1
                     }
                 }
-                if (forwardJ >= 0) {
-                    match[k] = forwardJ
-                    cursor = forwardJ
-                    matchedCount++
-                    continue
-                }
-                // a real repeat of an earlier line (the second chorus) still needs a very strong match
-                var repeatJ = -1
-                var repeatScore = ReuseThreshold + 0.08f
-                for (c in 0..cursor.coerceAtMost(m - 1)) {
-                    if (scores[k][c] > repeatScore) {
-                        repeatScore = scores[k][c]
-                        repeatJ = c
+                2 -> {
+                    if (i <= 0) break
+                    val choice = traceSkipCanon[at].toInt()
+                    i--
+                    // in the skip-canon table 1 means staying in this state, 2 came from a match, 3 from skip-heard
+                    state = when (choice) {
+                        2 -> 1
+                        3 -> 3
+                        else -> 2
                     }
                 }
-                if (repeatJ >= 0) {
-                    match[k] = repeatJ
-                    matchedCount++
+                else -> {
+                    if (j <= 0) break
+                    val choice = traceSkipHeard[at].toInt()
+                    j--
+                    // in the skip-heard table 1 means staying in this state, 2 came from a match, 3 from skip-canon
+                    state = when (choice) {
+                        2 -> 1
+                        3 -> 2
+                        else -> 3
+                    }
                 }
             }
         }
-        if (matchedCount < min(n, 2)) return null
-        if (n >= 5 && matchedCount * 10 < n * 3) return null
 
-        val out = ArrayList<List<HeardWord>>(n)
-        var lastCanon = -1
-        var lastEndMs = 0L
-        var k = 0
-        while (k < n) {
-            val canonIndex = match[k]
-            if (canonIndex < 0) {
-                // words from another song, an ad-lib or a line no official copy has: keep them rather than lose them
-                if (normTokens(heard[k].text).size >= 3) {
-                    out += heard[k].words.map { HeardWord(it.text, it.startMs, it.endMs) }
-                    lastEndMs = max(lastEndMs, heard[k].endMs)
-                }
-                k++
-                continue
-            }
-            // a pause inside one official line answers as several heard lines: they belong to the same row
-            val group = ArrayList<HeardLine>()
-            while (k < n && match[k] == canonIndex) {
-                group += heard[k]
-                k++
-            }
-            val first = group.first()
-            val last = group.last()
-            if (lastCanon >= 0 && canonIndex > lastCanon + 1) {
-                appendSkippedLines(canon, lastCanon + 1, canonIndex, lastEndMs, first.startMs, out)
-            }
-            val words = ArrayList<HeardWord>()
-            for (line in group) words += line.words
-            val timed = timeCanonicalLine(canon[canonIndex], words, first.startMs, last.endMs)
-            if (timed.isNotEmpty()) {
-                out += timed
-                lastEndMs = timed.last().endMs
-            }
-            lastCanon = max(lastCanon, canonIndex)
+        val matchedPerLine = IntArray(canon.size)
+        val matchedHeardLines = BooleanArray(heard.size)
+        for (ci in 0 until n) {
+            val hj = match[ci]
+            if (hj < 0) continue
+            matchedPerLine[canonWords[ci].line]++
+            matchedHeardLines[heardWords[hj].line] = true
         }
+        val matchedHeard = matchedHeardLines.count { it }
+        if (matchedHeard < minOf(2, heard.size)) return null
+        if (heard.size >= 5 && matchedHeard * 10 < heard.size * 3) return null
+
+        // a line needs a few real anchors, not one shared word, so a stray common word cannot add a whole line
+        val anchored = BooleanArray(canon.size)
+        for (li in canon.indices) {
+            val total = lineTo[li] - lineFrom[li]
+            if (total <= 0) continue
+            val needed = if (total <= 2) total else maxOf(2, (total + 3) / 4)
+            if (matchedPerLine[li] >= needed) anchored[li] = true
+        }
+        val first = anchored.indexOfFirst { it }
+        val last = anchored.indexOfLast { it }
+        if (first < 0 || last < first) return null
+
+        fun firstHeardStart(line: Int): Long? {
+            for (ci in lineFrom[line] until lineTo[line]) {
+                val hj = match[ci]
+                if (hj >= 0) return heardWords[hj].word.startMs
+            }
+            return null
+        }
+        fun lastHeardEnd(line: Int): Long? {
+            for (ci in lineTo[line] - 1 downTo lineFrom[line]) {
+                val hj = match[ci]
+                if (hj >= 0) return heardWords[hj].word.endMs
+            }
+            return null
+        }
+
+        // a verse the transcriber missed between two sung lines is put back only when the recording left enough time
+        // for it; a version that cut the verse has no gap and is not given words it never sang
+        val included = BooleanArray(canon.size)
+        var previous = first
+        included[previous] = true
+        for (li in first + 1..last) {
+            if (!anchored[li]) continue
+            if (li > previous + 1) {
+                val missing = (previous + 1 until li).filter { lineTo[it] > lineFrom[it] }
+                val previousEnd = lastHeardEnd(previous)
+                val nextStart = firstHeardStart(li)
+                if (missing.isNotEmpty() && previousEnd != null && nextStart != null) {
+                    val needed = missing.sumOf { (lineTo[it] - lineFrom[it]) * 220L + 200L }
+                    val gap = nextStart - previousEnd
+                    if (gap > 0 && gap >= needed * 55L / 100L) {
+                        for (index in missing) included[index] = true
+                    }
+                }
+            }
+            included[li] = true
+            previous = li
+        }
+
+        val items = ArrayList<AlignItem>()
+        for (li in first..last) {
+            if (!included[li]) continue
+            for (ci in lineFrom[li] until lineTo[li]) {
+                val hj = match[ci]
+                items += AlignItem(
+                    line = li,
+                    text = canonWords[ci].text,
+                    heard = if (hj >= 0) heardWords[hj] else null,
+                )
+            }
+        }
+        if (items.isEmpty()) return null
+
+        val starts = LongArray(items.size)
+        val ends = LongArray(items.size)
+        val isAnchor = BooleanArray(items.size)
+        for (index in items.indices) {
+            val anchor = items[index].heard ?: continue
+            val start = anchor.word.startMs.coerceAtLeast(0L)
+            starts[index] = start
+            ends[index] = maxOf(anchor.word.endMs, start + MinWordMs)
+            isAnchor[index] = true
+        }
+        val anchors = items.indices.filter { isAnchor[it] }
+        if (anchors.isEmpty()) return null
+
+        fun fill(fromIndex: Int, toIndex: Int, fromMs: Long, toMs: Long) {
+            val count = toIndex - fromIndex
+            if (count <= 0) return
+            val totalChars = (fromIndex until toIndex).sumOf { items[it].text.length + 1 }.coerceAtLeast(1)
+            val span = maxOf(toMs - fromMs, count * MinWordMs)
+            var weighted = 0L
+            for (index in fromIndex until toIndex) {
+                val start = fromMs + span * weighted / totalChars
+                weighted += items[index].text.length + 1
+                val end = fromMs + span * weighted / totalChars
+                starts[index] = start
+                ends[index] = maxOf(end, start + MinWordMs)
+            }
+        }
+
+        val firstAnchor = anchors.first()
+        if (firstAnchor > 0) {
+            val chars = (0 until firstAnchor).sumOf { items[it].text.length + 1 }
+            val span = maxOf(firstAnchor * MinWordMs, chars * 85L)
+            fill(0, firstAnchor, (starts[firstAnchor] - span).coerceAtLeast(0L), starts[firstAnchor])
+        }
+        for (index in 1 until anchors.size) {
+            val previousAnchor = anchors[index - 1]
+            val nextAnchor = anchors[index]
+            if (nextAnchor > previousAnchor + 1) {
+                val from = ends[previousAnchor]
+                val to = starts[nextAnchor]
+                fill(previousAnchor + 1, nextAnchor, from, maxOf(from, to))
+            }
+        }
+        val lastAnchor = anchors.last()
+        if (lastAnchor < items.size - 1) {
+            val chars = (lastAnchor + 1 until items.size).sumOf { items[it].text.length + 1 }
+            val span = maxOf((items.size - lastAnchor - 1) * MinWordMs, chars * 85L)
+            fill(lastAnchor + 1, items.size, ends[lastAnchor], ends[lastAnchor] + span)
+        }
+
+        val out = ArrayList<List<HeardWord>>()
+        var currentLine = -1
+        var current = ArrayList<HeardWord>()
+        for (index in items.indices) {
+            val item = items[index]
+            if (item.line != currentLine) {
+                if (current.isNotEmpty()) out += current
+                current = ArrayList()
+                currentLine = item.line
+            }
+            val start = starts[index].coerceAtLeast(0L)
+            val end = maxOf(ends[index], start + MinWordMs)
+            current += HeardWord(item.text, start, end)
+        }
+        if (current.isNotEmpty()) out += current
         return refineTiming(out).takeIf { it.isNotEmpty() }
     }
 
-    /**
-     * Puts back the official lines between two sung lines that the recording left time for. A line the transcriber
-     * misheard is not lost, while a verse this version simply cuts is not invented because the gap is too short.
-     */
-    private fun appendSkippedLines(
-        canon: List<String>,
-        from: Int,
-        to: Int,
-        fromMs: Long,
-        toMs: Long,
-        into: MutableList<List<HeardWord>>,
-    ) {
-        if (from >= to) return
-        val gap = toMs - fromMs
-        if (gap <= 0) return
-        val lines = (from until to).map { canon[it] }.filter { it.isNotBlank() }
-        if (lines.isEmpty()) return
-        val wordCounts = lines.map { line -> line.split(Regex("\\s+")).count { it.isNotBlank() } }
-        // about a fifth of a second per word plus a breath: below that the version cut these lines, not misheard them
-        val needed = wordCounts.sumOf { it * 220L + 200L }
-        if (gap < needed * 0.55) return
-        val total = wordCounts.sum().coerceAtLeast(1)
-        var at = fromMs
-        for (index in lines.indices) {
-            val share = wordCounts[index].toFloat() / total
-            val end = (at + (gap * share).toLong()).coerceAtLeast(at + 300L)
-            val timed = timeCanonicalLine(lines[index], emptyList(), at, end)
-            if (timed.isNotEmpty()) into += timed
-            at = end
-        }
-    }
+    private class AlignCanonWord(val line: Int, val text: String, val norm: String)
 
-    private fun coverageInLine(heard: String, canonLine: String): Float {
-        val h = normTokens(heard)
-        if (h.isEmpty()) return 0f
-        val c = normTokens(canonLine).toSet()
-        if (c.isEmpty()) return 0f
-        return h.count { it in c }.toFloat() / h.size
-    }
+    private class AlignHeardWord(val line: Int, val word: HeardWord, val norm: String)
+
+    private class AlignItem(val line: Int, val text: String, val heard: AlignHeardWord?)
 
     /**
-     * Puts the official words of one line on the heard words: words that were heard in both versions keep their real
-     * heard times as anchors, the words between anchors share the gap by length, and a line whose words do not line up
-     * at all is spread over the line's heard span.
+     * How close two normalised words are. A short word only matches exactly; a longer one may differ by a consonant or
+     * a final sound, which is the usual way a sung word is misheard. The first letter has to survive, which keeps
+     * unrelated words of the same length from becoming anchors.
      */
-    private fun timeCanonicalLine(
-        text: String,
-        heard: List<HeardWord>,
-        fromMs: Long,
-        toMs: Long,
-    ): List<HeardWord> {
-        val words = text.split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (words.isEmpty()) return emptyList()
-        val safeFrom = fromMs.coerceAtLeast(0L)
-        val safeTo = toMs.coerceAtLeast(safeFrom)
-        val anchors = lcsAnchors(words.map { normToken(it) }, heard.map { normToken(it.text) })
-        val out = ArrayList<HeardWord>(words.size)
-        var prevEnd = safeFrom
-        var cursor = 0
-        while (cursor < words.size) {
-            val anchor = anchors[cursor]
-            if (anchor != null) {
-                val hw = heard[anchor]
-                val start = hw.startMs.coerceIn(safeFrom, safeTo)
-                val end = max(hw.endMs, start + MinWordMs).coerceAtMost(max(safeTo, start + MinWordMs))
-                out += HeardWord(words[cursor], max(start, 0L), end)
-                prevEnd = end
-                cursor++
-            } else {
-                var next = cursor
-                while (next < words.size && anchors[next] == null) next++
-                val run = words.subList(cursor, next)
-                val runStart = prevEnd.coerceIn(safeFrom, max(safeTo, safeFrom))
-                val runEnd = if (next < words.size) {
-                    val nextStart = heard[anchors[next]!!].startMs
-                    max(nextStart, runStart + run.size * 40L)
-                } else {
-                    max(safeTo, runStart + run.size * 40L)
-                }
-                val totalChars = run.sumOf { it.length }.coerceAtLeast(1)
-                var at = runStart
-                val span = (runEnd - runStart).coerceAtLeast(run.size * MinWordMs)
-                for (word in run) {
-                    val share = word.length.toFloat() / totalChars
-                    val end = (at + (span * share).toLong()).coerceAtLeast(at + MinWordMs)
-                    out += HeardWord(word, at, end)
-                    at = end
-                }
-                prevEnd = at
-                cursor = next
-            }
-        }
-        return out
+    private fun tokenSimilarity(a: String, b: String): Float {
+        if (a == b) return 1f
+        val short = minOf(a.length, b.length)
+        val long = maxOf(a.length, b.length)
+        if (short <= 2) return 0f
+        if (a[0] != b[0]) return 0f
+        if (long - short > 2) return 0f
+        val distance = editDistance(a, b)
+        val similarity = 1f - distance.toFloat() / long
+        return if (similarity >= 0.66f) similarity else 0f
     }
 
-    /** Indices of the longest common subsequence of normalised words: canon index -> heard index. */
-    private fun lcsAnchors(canon: List<String>, heard: List<String>): Map<Int, Int> {
-        val n = canon.size
-        val m = heard.size
-        if (n == 0 || m == 0) return emptyMap()
-        val dp = Array(n + 1) { IntArray(m + 1) }
-        for (i in 1..n) {
-            for (j in 1..m) {
-                dp[i][j] = if (canon[i - 1].isNotEmpty() && canon[i - 1] == heard[j - 1]) {
-                    dp[i - 1][j - 1] + 1
-                } else {
-                    max(dp[i - 1][j], dp[i][j - 1])
-                }
+    private fun editDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        var previous = IntArray(b.length + 1) { it }
+        var current = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            current[0] = i
+            for (j in 1..b.length) {
+                val replace = previous[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1
+                current[j] = minOf(previous[j] + 1, current[j - 1] + 1, replace)
             }
+            val swap = previous
+            previous = current
+            current = swap
         }
-        val result = HashMap<Int, Int>()
-        var i = n
-        var j = m
-        while (i > 0 && j > 0) {
-            if (canon[i - 1].isNotEmpty() && canon[i - 1] == heard[j - 1]) {
-                result[i - 1] = j - 1
-                i--
-                j--
-            } else if (dp[i - 1][j] >= dp[i][j - 1]) {
-                i--
-            } else {
-                j--
-            }
-        }
-        return result
+        return previous[b.length]
     }
 
     /** Keeps every word and line moving forward in time, with no word shorter than the sweep needs. */
     fun normalizeTiming(lines: List<List<HeardWord>>): List<List<HeardWord>> {
         var previousStart = Long.MIN_VALUE / 4
+        var previousEnd = Long.MIN_VALUE / 4
         val out = ArrayList<List<HeardWord>>(lines.size)
         for (line in lines) {
             val kept = ArrayList<HeardWord>(line.size)
             for (word in line) {
                 val start = max(word.startMs.coerceAtLeast(0L), previousStart + 30L)
-                val end = max(word.endMs, start + MinWordMs)
+                val end = maxOf(word.endMs, start + MinWordMs, previousEnd)
                 kept += HeardWord(word.text, start, end)
                 previousStart = start
+                previousEnd = end
             }
             if (kept.isNotEmpty()) out += kept
         }
