@@ -483,6 +483,10 @@ fun NavGraphBuilder.navigationBuilder(
         com.mochyy.mochymusic.ui.screens.radio.PersonalRadioScreen(navController = navController)
     }
 
+    composable("my_radio_voice") {
+        com.mochyy.mochymusic.ui.screens.radio.RadioVoiceSettingsScreen(navController = navController)
+    }
+
     composable("cipher_settings") {
         com.mochyy.mochymusic.ui.screens.settings.CipherSettingsScreen(navController = navController)
     }

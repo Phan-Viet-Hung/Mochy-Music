@@ -229,8 +229,19 @@ import com.mochyy.mochymusic.playback.audio.pass.PassBlockersBefore
 import com.mochyy.mochymusic.playback.audio.pass.restorePassBlockers
 import com.mochyy.mochymusic.playback.audio.pass.passBlockersOf
 import com.mochyy.mochymusic.playback.radio.DjVoice
+import com.mochyy.mochymusic.radio.DjMomentKind
+import com.mochyy.mochymusic.radio.DjPersona
+import com.mochyy.mochymusic.radio.DjPreviewLine
+import com.mochyy.mochymusic.radio.DjTalkDepth
 import com.mochyy.mochymusic.radio.PersonalRadioQueue
+import com.mochyy.mochymusic.radio.dueDjMoments
+import com.mochyy.mochymusic.radio.momentLine
 import com.mochyy.mochymusic.radio.stationLine
+import com.mochyy.mochymusic.radio.voice.DjSpeechSettings
+import com.mochyy.mochymusic.radio.voice.DjSpeaker
+import com.mochyy.mochymusic.radio.voice.DjSpeakerPhase
+import com.mochyy.mochymusic.radio.voice.readDjRadioSettings
+import com.mochyy.mochymusic.constants.DjPersonaKey
 import com.mochyy.mochymusic.vibe.VibePoint
 import com.mochyy.mochymusic.vibe.VibeRepository
 import com.mochyy.mochymusic.vibe.VibeScanProgress
@@ -632,14 +643,18 @@ class MusicService :
         VibeRepository(applicationContext) { createDataSourceFactory() }
     }
     // the virtual dj behind the personal station: its voice, the line it last said, and the music held under it
-    private var djVoiceInit = false
-    private val djVoice by lazy {
-        djVoiceInit = true
-        DjVoice(applicationContext)
+    private var djSpeakerInit = false
+    private val djSpeaker by lazy {
+        djSpeakerInit = true
+        DjSpeaker(applicationContext)
     }
     private val djLineState = MutableStateFlow<String?>(null)
     val djLine: StateFlow<String?> = djLineState.asStateFlow()
-    val djVoiceStatus: StateFlow<DjVoice.Status> get() = djVoice.status
+    val djVoiceStatus: StateFlow<DjVoice.Status> get() = djSpeaker.androidStatus
+    val djPhase: StateFlow<DjSpeakerPhase> get() = djSpeaker.phase
+    val djPreviewing: StateFlow<Boolean> get() = djSpeaker.previewing
+    val djVoiceError: StateFlow<String?> get() = djSpeaker.lastError
+    val djActiveVoice: StateFlow<String?> get() = djSpeaker.activeLabel
     private val personalRadioState = MutableStateFlow(false)
     val personalRadioActive: StateFlow<Boolean> = personalRadioState.asStateFlow()
     private var djSongsSinceTalk = 0
@@ -647,7 +662,10 @@ class MusicService :
     private var djConsideredId: String? = null
     private var djCurrentId: String? = null
     private var djLineJob: Job? = null
+    private var djLineSpeechJob: Job? = null
     private var djWatchJob: Job? = null
+    private var djMomentJob: Job? = null
+    private var djDuckGuardJob: Job? = null
     private var djSpeechGeneration = 0
     private var djIntroPending = false
     private var djIntroDone = false
@@ -807,18 +825,24 @@ class MusicService :
         personalRadioState.value = true
         djLineJob?.cancel()
         djLineState.value = null
+        djLineSpeechJob?.cancel()
+        djLineSpeechJob = null
         djSongsSinceTalk = 0
         djLastAnnouncedId = null
         djConsideredId = null
         djCurrentId = null
+        djMomentJob?.cancel()
+        djMomentJob = null
+        djDuckGuardJob?.cancel()
+        djDuckGuardJob = null
         // starting a new run cuts off a line still being read for the old one
         djSpeechGeneration++
-        if (djVoiceInit) djVoice.stop()
+        if (djSpeakerInit) djSpeaker.stop()
         setDjDuck(false)
         val talkative = radio.config.chattiness.level > 0
         djIntroPending = talkative
         djIntroDone = !talkative
-        if (talkative) djVoice.prepare()
+        if (talkative) djSpeaker.prepare(djRadioSettings().voice)
         startDjWatcher(radio)
         if (talkative) startDjIntro(radio)
     }
@@ -827,8 +851,14 @@ class MusicService :
         personalRadioState.value = false
         djLineJob?.cancel()
         djLineJob = null
+        djLineSpeechJob?.cancel()
+        djLineSpeechJob = null
         djWatchJob?.cancel()
         djWatchJob = null
+        djMomentJob?.cancel()
+        djMomentJob = null
+        djDuckGuardJob?.cancel()
+        djDuckGuardJob = null
         djLineState.value = null
         djSongsSinceTalk = 0
         djLastAnnouncedId = null
@@ -837,7 +867,50 @@ class MusicService :
         djIntroPending = false
         djIntroDone = true
         djSpeechGeneration++
-        if (djVoiceInit) djVoice.stop()
+        if (djSpeakerInit) djSpeaker.stop()
+        setDjDuck(false)
+    }
+
+    private fun djRadioSettings() = readDjRadioSettings(dataStore)
+
+    /** Auditions the selected voice from the radio settings page, interrupting any line on air. */
+    fun previewDjVoice(settings: DjSpeechSettings) {
+        val speaker = djSpeaker
+        val persona = runCatching { DjPersona.valueOf(dataStore.get(DjPersonaKey, DjPersona.MOC.name)) }
+            .getOrDefault(DjPersona.MOC)
+        djLineSpeechJob?.cancel()
+        djLineSpeechJob = null
+        djDuckGuardJob?.cancel()
+        djDuckGuardJob = null
+        speaker.prepare(settings)
+        speaker.stop()
+        setDjDuck(false)
+        val started = speaker.speak(
+            settings = settings,
+            text = DjPreviewLine,
+            pitch = persona.talkPitch,
+            rate = persona.talkRate,
+            preview = true,
+            onStart = { setDjDuck(true) },
+            onDone = { setDjDuck(false) },
+        )
+        if (started) {
+            // never leave the music held down if a preview callback goes missing
+            djDuckGuardJob?.cancel()
+            djDuckGuardJob = scope.launch {
+                delay(25_000L)
+                if (djSpeaker.previewing.value) {
+                    djSpeaker.stop()
+                    setDjDuck(false)
+                }
+            }
+        }
+    }
+
+    fun stopDjVoice() {
+        djDuckGuardJob?.cancel()
+        djDuckGuardJob = null
+        if (djSpeakerInit) djSpeaker.stop()
         setDjDuck(false)
     }
 
@@ -881,8 +954,14 @@ class MusicService :
     private fun beginDjItem(mediaId: String) {
         if (djCurrentId == mediaId) return
         djCurrentId = mediaId
+        djMomentJob?.cancel()
+        djMomentJob = null
+        djDuckGuardJob?.cancel()
+        djDuckGuardJob = null
+        djLineSpeechJob?.cancel()
+        djLineSpeechJob = null
         djSpeechGeneration++
-        if (djVoiceInit) djVoice.stop()
+        if (djSpeakerInit) djSpeaker.stop()
         setDjDuck(false)
     }
 
@@ -905,6 +984,7 @@ class MusicService :
                     val line = radio.config.persona.stationLine()
                     publishDjLine(line)
                     speakDjLine(line, radio, item.mediaId, djSpeechGeneration)
+                    scheduleDjMoments(radio, item, djRadioSettings().depth)
                     return@launch
                 }
                 delay(300L)
@@ -935,6 +1015,65 @@ class MusicService :
         val line = radio.lineFor(metadata.title, artist, bpm)
         publishDjLine(line)
         speakDjLine(line, radio, mediaId, djSpeechGeneration)
+        scheduleDjMoments(radio, item, djRadioSettings().depth)
+    }
+
+    /** Deeper dj presence: keeps speaking at the middle, late build-up and outro of an announced song. */
+    private fun scheduleDjMoments(radio: PersonalRadioQueue, item: MediaItem, depth: DjTalkDepth) {
+        djMomentJob?.cancel()
+        djMomentJob = null
+        if (depth.extraMoments.isEmpty()) return
+        val mediaId = item.mediaId
+        if (mediaId.isBlank()) return
+        val generation = djSpeechGeneration
+        djMomentJob = scope.launch {
+            val fired = HashSet<DjMomentKind>()
+            var lastSpokenAt = 0L
+            while (personalRadioState.value && currentQueue === radio && generation == djSpeechGeneration) {
+                val current = player.currentMediaItem
+                if (current == null || current.mediaId != mediaId) return@launch
+                if (player.isPlaying) {
+                    val duration = player.duration
+                    val position = player.currentPosition
+                    if (duration > 0L && position > 0L) {
+                        val due = dueDjMoments(depth, duration, position, fired)
+                        val progress = position.toFloat() / duration.toFloat()
+                        depth.extraMoments.filter { it.fraction <= progress }.forEach { fired += it.kind }
+                        if (due.isNotEmpty()) {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (lastSpokenAt == 0L || now - lastSpokenAt >= 4_000L) {
+                                lastSpokenAt = now
+                                speakDjMoment(radio, item, mediaId, due.last(), generation)
+                            }
+                        }
+                    }
+                }
+                delay(500L)
+            }
+        }
+    }
+
+    private fun speakDjMoment(
+        radio: PersonalRadioQueue,
+        item: MediaItem,
+        mediaId: String,
+        kind: DjMomentKind,
+        generation: Int,
+    ) {
+        val metadata = item.metadata ?: return
+        val artist = metadata.artists.joinToString { it.name }
+        val bpm = if (crossmixAnalysisInit) crossmixAnalysisRepository.cached(mediaId)?.bpm?.toInt() else null
+        val nextTitle = runCatching {
+            val index = player.nextMediaItemIndex
+            if (index != C.INDEX_UNSET && index in 0 until player.mediaItemCount) {
+                player.getMediaItemAt(index).metadata?.title
+            } else {
+                null
+            }
+        }.getOrNull()
+        val line = radio.config.persona.momentLine(kind, metadata.title, artist, bpm, nextTitle)
+        publishDjLine(line)
+        speakDjLine(line, radio, mediaId, generation, initialDelayMs = 0L)
     }
 
     private fun speakDjLine(
@@ -942,10 +1081,13 @@ class MusicService :
         radio: PersonalRadioQueue,
         mediaId: String,
         generation: Int,
+        initialDelayMs: Long = 1_400L,
     ) {
-        scope.launch {
+        djLineSpeechJob?.cancel()
+        djDuckGuardJob?.cancel()
+        djLineSpeechJob = scope.launch {
             // let the song establish itself, and wait out a crossfade instead of dropping the line
-            delay(1_400L)
+            if (initialDelayMs > 0L) delay(initialDelayMs)
             var waited = 0L
             while (generation == djSpeechGeneration && (isCrossfading || transport.isFading) && waited < 6_000L) {
                 delay(250L)
@@ -955,16 +1097,19 @@ class MusicService :
             if (player.currentMediaItem?.mediaId != mediaId) return@launch
             if (!player.isPlaying || !hasAudioFocus || isMuted.value) return@launch
             // the music dips only when the voice actually starts, so a slow engine never leaves it held down in silence
-            val started = djVoice.speak(
-                line,
-                radio.config.persona.talkPitch,
-                radio.config.persona.talkRate,
+            val started = djSpeaker.speak(
+                settings = djRadioSettings().voice,
+                text = line,
+                pitch = radio.config.persona.talkPitch,
+                rate = radio.config.persona.talkRate,
                 onStart = { if (generation == djSpeechGeneration) setDjDuck(true) },
                 onDone = { if (generation == djSpeechGeneration) setDjDuck(false) },
             )
             if (!started) return@launch
-            // a broken tts callback must not leave the music held down for the rest of the song
-            scope.launch {
+            // a broken tts callback must not leave the music held down for the rest of the song,
+            // and a newer line replaces this guard instead of letting it lift the newer line's duck
+            djDuckGuardJob?.cancel()
+            djDuckGuardJob = scope.launch {
                 delay(25_000L)
                 if (generation == djSpeechGeneration) setDjDuck(false)
             }
@@ -5552,8 +5697,9 @@ class MusicService :
         playerSpectra.clear()
         if (crossmixAnalysisInit) crossmixAnalysisRepository.release()
         if (vibeRepositoryInit) vibeRepository.release()
-        if (djVoiceInit) djVoice.release()
+        if (djSpeakerInit) djSpeaker.release()
         djLineJob?.cancel()
+        djMomentJob?.cancel()
         vibeScanJob?.cancel()
         if (audioAnalysisInit) audioAnalysis.release()
         if (videoAudioSyncInit) videoAudioSync.release()

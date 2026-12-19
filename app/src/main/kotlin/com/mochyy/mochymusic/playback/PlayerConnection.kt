@@ -521,6 +521,16 @@ class PlayerConnection(
     /** Whether a voice is installed, so the station can say why the dj is only text. */
     val djVoiceStatus: StateFlow<com.mochyy.mochymusic.playback.radio.DjVoice.Status> get() = service.djVoiceStatus
 
+    /** What the dj's speaker is doing, which engine is reading, and the last voice error. */
+    val djPhase: StateFlow<com.mochyy.mochymusic.radio.voice.DjSpeakerPhase> get() = service.djPhase
+    val djPreviewing: StateFlow<Boolean> get() = service.djPreviewing
+    val djVoiceError: StateFlow<String?> get() = service.djVoiceError
+    val djActiveVoice: StateFlow<String?> get() = service.djActiveVoice
+
+    /** Reads a sample line with the selected voice so the settings screen can audition it. */
+    fun previewDjVoice(settings: com.mochyy.mochymusic.radio.voice.DjSpeechSettings) = service.previewDjVoice(settings)
+    fun stopDjVoice() = service.stopDjVoice()
+
     val personalRadioActive: StateFlow<Boolean> get() = service.personalRadioActive
 
     suspend fun fetchLyricsForMixIt(item: MediaItem): String? = service.fetchLyricsForMixIt(item)

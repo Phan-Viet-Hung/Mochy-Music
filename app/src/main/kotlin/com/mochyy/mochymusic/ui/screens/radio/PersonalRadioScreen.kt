@@ -79,6 +79,8 @@ import com.mochyy.mochymusic.radio.DjPersona
 import com.mochyy.mochymusic.radio.PersonalRadioQueue
 import com.mochyy.mochymusic.radio.RadioConfig
 import com.mochyy.mochymusic.radio.RadioPicker
+import com.mochyy.mochymusic.radio.voice.DjSpeakerPhase
+import com.mochyy.mochymusic.radio.voice.DjVoiceEngine
 import com.mochyy.mochymusic.ui.theme.InterFontFamily
 import com.mochyy.mochymusic.ui.utils.resize
 import com.mochyy.mochymusic.ui.utils.stableSystemBars
@@ -109,12 +111,24 @@ fun PersonalRadioScreen(navController: NavController) {
     val voiceStatus by produceState(initialValue = DjVoice.Status.IDLE, connection) {
         connection?.djVoiceStatus?.collect { value = it }
     }
+    val voiceSettings = rememberDjRadioSettings()
+    val djPhase by collectFlowState(connection?.djPhase, DjSpeakerPhase.IDLE)
+    val djActiveVoice by collectFlowState<String?>(connection?.djActiveVoice, null)
     val context = LocalContext.current
     fun openVoiceSettings() {
         val intent = Intent("com.android.settings.TTS_SETTINGS")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         runCatching { context.startActivity(intent) }
     }
+    fun openVoiceStudio() {
+        navController.navigate(RadioVoiceSettingsRoute)
+    }
+    val voice = voiceSettings.voice
+    val voiceDepth = voiceSettings.depth
+    val voiceProblem = voice.missingReason() != null
+    // only the phone voice being the primary engine warrants the system-TTS notice; a working remote
+    // voice does not need its optional fallback installed
+    val needsAndroidVoice = voice.engine == DjVoiceEngine.ANDROID
 
     val personaState = rememberPreference(DjPersonaKey, defaultValue = DjPersona.MOC.name)
     val talkState = rememberPreference(DjChattinessKey, defaultValue = DjChattiness.BALANCED.level)
@@ -243,9 +257,35 @@ fun PersonalRadioScreen(navController: NavController) {
                 DjBubble(line = djLine.orEmpty(), accent = persona.color)
             }
 
-            if (onAir && chattiness.level > 0 && voiceStatus == DjVoice.Status.UNAVAILABLE) {
-                VoiceUnavailableNotice(accent = persona.color, onOpenSettings = ::openVoiceSettings)
+            if (onAir && chattiness.level > 0) {
+                if (voiceProblem) {
+                    VoiceNotice(
+                        accent = persona.color,
+                        text = stringResource(R.string.myradio_voice_problem_notice),
+                        actionText = stringResource(R.string.myradio_voice_open_settings),
+                        onOpenSettings = ::openVoiceStudio,
+                    )
+                } else if (needsAndroidVoice && voiceStatus == DjVoice.Status.UNAVAILABLE) {
+                    VoiceNotice(
+                        accent = persona.color,
+                        text = stringResource(R.string.myradio_no_voice),
+                        actionText = stringResource(R.string.myradio_open_tts),
+                        onOpenSettings = ::openVoiceSettings,
+                    )
+                }
             }
+
+            VoiceStudioCard(
+                voiceLabel = voice.displayLabel(),
+                styleLabel = stringResource(voice.style.labelRes()),
+                intensity = voice.intensity,
+                depthLabel = stringResource(voiceDepth.labelRes()),
+                accent = persona.color,
+                phase = djPhase,
+                activeVoice = djActiveVoice,
+                missing = voiceProblem,
+                onClick = ::openVoiceStudio,
+            )
 
             SectionLabel(text = stringResource(R.string.myradio_dj))
             Row(
@@ -471,19 +511,24 @@ private fun DjBubble(line: String, accent: Color) {
 }
 
 @Composable
-private fun VoiceUnavailableNotice(accent: Color, onOpenSettings: () -> Unit) {
+private fun VoiceNotice(
+    accent: Color,
+    text: String,
+    actionText: String,
+    onOpenSettings: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = 16.dp, end = 16.dp, top = 10.dp)
             .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
             .background(Color(0xFFFF6C92).copy(alpha = 0.07f))
-            .border(1.dp, Color(0xFFFF6C92).copy(alpha = 0.22f), androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+            .border(1.dp, Color(0xFFFFC46B).copy(alpha = 0.26f), androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
             .padding(horizontal = 13.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = stringResource(R.string.myradio_no_voice),
+            text = text,
             color = StationInk.copy(alpha = 0.82f),
             fontFamily = InterFontFamily,
             fontSize = 11.5.sp,
@@ -501,13 +546,129 @@ private fun VoiceUnavailableNotice(accent: Color, onOpenSettings: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = stringResource(R.string.myradio_open_tts),
+                text = actionText,
                 color = accent,
                 fontFamily = InterFontFamily,
                 fontWeight = FontWeight.Bold,
                 fontSize = 10.sp,
             )
         }
+    }
+}
+
+@Composable
+private fun VoiceStudioCard(
+    voiceLabel: String,
+    styleLabel: String,
+    intensity: Int,
+    depthLabel: String,
+    accent: Color,
+    phase: DjSpeakerPhase,
+    activeVoice: String?,
+    missing: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp)
+            .clip(shape)
+            .background(Color.White.copy(alpha = 0.045f))
+            .border(
+                1.dp,
+                if (missing) Color(0xFFFFC46B).copy(alpha = 0.38f) else accent.copy(alpha = 0.22f),
+                shape,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(accent.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.radio),
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(17.dp),
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.myradio_voice_card_title).uppercase(),
+                color = accent.copy(alpha = 0.85f),
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.sp,
+                letterSpacing = 1.sp,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = voiceLabel,
+                color = StationInk,
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = stringResource(
+                    R.string.myradio_voice_card_summary,
+                    styleLabel,
+                    intensity,
+                    depthLabel,
+                ),
+                color = StationMuted,
+                fontFamily = InterFontFamily,
+                fontSize = 10.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (phase != DjSpeakerPhase.IDLE) {
+                Spacer(Modifier.height(4.dp))
+                val status = when {
+                    phase == DjSpeakerPhase.SYNTHESIZING ->
+                        stringResource(R.string.myradio_voice_preparing)
+                    activeVoice != null ->
+                        stringResource(R.string.myradio_voice_speaking_by, activeVoice)
+                    else -> stringResource(R.string.myradio_voice_speaking)
+                }
+                Text(
+                    text = status,
+                    color = accent,
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else if (missing) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.myradio_voice_not_ready),
+                    color = Color(0xFFFFC46B),
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = stringResource(R.string.myradio_voice_card_change),
+            color = accent,
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+        )
     }
 }
 

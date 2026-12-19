@@ -12,6 +12,13 @@ import com.mochyy.mochymusic.constants.DiscordAccessTokenKey
 import com.mochyy.mochymusic.constants.DiscordLoginStateKey
 import com.mochyy.mochymusic.constants.DiscordLoginVerifierKey
 import com.mochyy.mochymusic.constants.DiscordRefreshTokenKey
+import com.mochyy.mochymusic.constants.DjVoiceAzureKey
+import com.mochyy.mochymusic.constants.DjVoiceCustomKey
+import com.mochyy.mochymusic.constants.DjVoiceElevenLabsKey
+import com.mochyy.mochymusic.constants.DjVoiceGeminiKey
+import com.mochyy.mochymusic.constants.DjVoiceGroqKey
+import com.mochyy.mochymusic.constants.DjVoiceMiniMaxKey
+import com.mochyy.mochymusic.constants.DjVoiceOpenAiKey
 import com.mochyy.mochymusic.constants.InnerTubeCookieKey
 import com.mochyy.mochymusic.constants.LastFMSessionKey
 import com.mochyy.mochymusic.constants.LibreFmSessionKey
@@ -71,6 +78,13 @@ class SecretPreferences(private val raw: DataStore<Preferences>) : DataStore<Pre
             ListenBrainzTokenKey,
             OpenRouterApiKey,
             DeeplApiKey,
+            DjVoiceOpenAiKey,
+            DjVoiceGeminiKey,
+            DjVoiceGroqKey,
+            DjVoiceElevenLabsKey,
+            DjVoiceMiniMaxKey,
+            DjVoiceAzureKey,
+            DjVoiceCustomKey,
             MonochromePlaybackApiTokenKey,
             MonochromeTurnstileJwtKey,
             TurnstileBypassTokenKey,
