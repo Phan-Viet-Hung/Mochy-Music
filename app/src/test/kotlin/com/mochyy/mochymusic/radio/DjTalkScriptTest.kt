@@ -118,6 +118,34 @@ class DjTalkScriptTest {
     }
 
     @Test
+    fun `long mixes use two minute check-ins at throughout depth instead of hour fractions`() {
+        val threeHours = 3 * 60 * 60_000L
+        // the old fractional path would wait until 28% (over 50 minutes) for the first extra line
+        assertTrue(dueDjMoments(DjTalkDepth.THROUGHOUT, threeHours, 120_000L, emptySet()).isEmpty())
+        // long-mix cadence: next boundary after position (service fires when position >= nextLongAt)
+        assertEquals(120_000L, dueLongTrackCheckIn(DjTalkDepth.THROUGHOUT, threeHours, 0L, 120_000L))
+        assertEquals(120_000L, dueLongTrackCheckIn(DjTalkDepth.THROUGHOUT, threeHours, 119_999L, 120_000L))
+        assertEquals(240_000L, dueLongTrackCheckIn(DjTalkDepth.THROUGHOUT, threeHours, 120_000L, 120_000L))
+        assertEquals(720_000L, dueLongTrackCheckIn(DjTalkDepth.THROUGHOUT, threeHours, 600_000L, 120_000L))
+        assertEquals(120_000L, LongTrackIntervalMs)
+        assertEquals(480_000L, LongTrackThresholdMs)
+    }
+
+    @Test
+    fun `long mix cadence only applies to throughout depth on tracks over eight minutes`() {
+        val eightMinutes = 8 * 60_000L
+        // exactly the threshold counts as long; one millisecond under keeps the fractional schedule
+        assertEquals(240_000L, dueLongTrackCheckIn(DjTalkDepth.THROUGHOUT, eightMinutes, 120_000L, 120_000L))
+        assertEquals(null, dueLongTrackCheckIn(DjTalkDepth.THROUGHOUT, eightMinutes - 1L, 120_000L, 120_000L))
+        // lighter depths still use their own moments
+        assertEquals(null, dueLongTrackCheckIn(DjTalkDepth.BOOKENDS, eightMinutes, 120_000L, 120_000L))
+        assertEquals(null, dueLongTrackCheckIn(DjTalkDepth.MIDDLE, eightMinutes, 120_000L, 120_000L))
+        assertEquals(null, dueLongTrackCheckIn(DjTalkDepth.INTRO, eightMinutes, 120_000L, 120_000L))
+        // negative position never triggers
+        assertEquals(null, dueLongTrackCheckIn(DjTalkDepth.THROUGHOUT, eightMinutes, -1L, 120_000L))
+    }
+
+    @Test
     fun `preview line is non-empty vietnamese copy`() {
         assertTrue(DjPreviewLine.isNotBlank())
         assertTrue(DjPreviewLine.contains("giọng"))

@@ -62,6 +62,26 @@ fun dueDjMoments(
 
 private const val MinDepthSongMs = 45_000L
 
+// long mixes/DJ sets (a 3-hour session is one "song" to the player) need time-based check-ins,
+// not 28%/62%/88% of the whole track; only the deepest depth turns these on
+const val LongTrackThresholdMs = 8 * 60_000L
+const val LongTrackIntervalMs = 120_000L
+
+/**
+ * Next check-in position (ms) for a long track, or null when the timed cadence does not apply.
+ * The first check-in lands at [intervalMs] in, then every [intervalMs] after that.
+ */
+fun dueLongTrackCheckIn(
+    depth: DjTalkDepth,
+    durationMs: Long,
+    positionMs: Long,
+    intervalMs: Long = LongTrackIntervalMs,
+): Long? {
+    if (depth != DjTalkDepth.THROUGHOUT) return null
+    if (durationMs < LongTrackThresholdMs || positionMs < 0L || intervalMs <= 0L) return null
+    return ((positionMs / intervalMs) + 1) * intervalMs
+}
+
 /** A line that fits the moment inside the song, not just the opening announcement. */
 fun DjPersona.momentLine(
     kind: DjMomentKind,

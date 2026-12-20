@@ -233,8 +233,11 @@ import com.mochyy.mochymusic.radio.DjMomentKind
 import com.mochyy.mochymusic.radio.DjPersona
 import com.mochyy.mochymusic.radio.DjPreviewLine
 import com.mochyy.mochymusic.radio.DjTalkDepth
+import com.mochyy.mochymusic.radio.LongTrackIntervalMs
+import com.mochyy.mochymusic.radio.LongTrackThresholdMs
 import com.mochyy.mochymusic.radio.PersonalRadioQueue
 import com.mochyy.mochymusic.radio.dueDjMoments
+import com.mochyy.mochymusic.radio.dueLongTrackCheckIn
 import com.mochyy.mochymusic.radio.momentLine
 import com.mochyy.mochymusic.radio.stationLine
 import com.mochyy.mochymusic.radio.voice.DjSpeechSettings
@@ -967,11 +970,8 @@ class MusicService :
 
     private fun startDjIntro(radio: PersonalRadioQueue) {
         scope.launch {
-            // wait for the station's own queue to land and start, however long a blended start takes
-            val startedAt = android.os.SystemClock.elapsedRealtime()
-            while (personalRadioState.value && !djIntroDone && currentQueue === radio &&
-                android.os.SystemClock.elapsedRealtime() - startedAt < 9_000L
-            ) {
+            // wait for the station's own queue to land and start, however long a blended start or slow stream takes
+            while (personalRadioState.value && !djIntroDone && currentQueue === radio) {
                 val ready = queueTitle == radio.stationTitle() && player.currentMediaItem != null && player.isPlaying
                 if (ready && hasAudioFocus && !isMuted.value) {
                     val item = player.currentMediaItem ?: break
@@ -989,7 +989,8 @@ class MusicService :
                 }
                 delay(300L)
             }
-            if (!djIntroDone) djIntroPending = false
+            // only clear this station's flag; a new station may already be waiting for its own intro
+            if (currentQueue === radio && !djIntroDone) djIntroPending = false
         }
     }
 
@@ -1022,13 +1023,13 @@ class MusicService :
     private fun scheduleDjMoments(radio: PersonalRadioQueue, item: MediaItem, depth: DjTalkDepth) {
         djMomentJob?.cancel()
         djMomentJob = null
-        if (depth.extraMoments.isEmpty()) return
         val mediaId = item.mediaId
         if (mediaId.isBlank()) return
         val generation = djSpeechGeneration
         djMomentJob = scope.launch {
             val fired = HashSet<DjMomentKind>()
             var lastSpokenAt = 0L
+            var nextLongAt = LongTrackIntervalMs
             while (personalRadioState.value && currentQueue === radio && generation == djSpeechGeneration) {
                 val current = player.currentMediaItem
                 if (current == null || current.mediaId != mediaId) return@launch
@@ -1036,14 +1037,25 @@ class MusicService :
                     val duration = player.duration
                     val position = player.currentPosition
                     if (duration > 0L && position > 0L) {
-                        val due = dueDjMoments(depth, duration, position, fired)
-                        val progress = position.toFloat() / duration.toFloat()
-                        depth.extraMoments.filter { it.fraction <= progress }.forEach { fired += it.kind }
-                        if (due.isNotEmpty()) {
-                            val now = android.os.SystemClock.elapsedRealtime()
-                            if (lastSpokenAt == 0L || now - lastSpokenAt >= 4_000L) {
-                                lastSpokenAt = now
-                                speakDjMoment(radio, item, mediaId, due.last(), generation)
+                        if (depth == DjTalkDepth.THROUGHOUT && duration >= LongTrackThresholdMs) {
+                            if (position >= nextLongAt) {
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                if (lastSpokenAt == 0L || now - lastSpokenAt >= 4_000L) {
+                                    nextLongAt = dueLongTrackCheckIn(depth, duration, position) ?: (nextLongAt + LongTrackIntervalMs)
+                                    lastSpokenAt = now
+                                    speakDjMoment(radio, item, mediaId, DjMomentKind.MID, generation)
+                                }
+                            }
+                        } else {
+                            val due = dueDjMoments(depth, duration, position, fired)
+                            val progress = position.toFloat() / duration.toFloat()
+                            depth.extraMoments.filter { it.fraction <= progress }.forEach { fired += it.kind }
+                            if (due.isNotEmpty()) {
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                if (lastSpokenAt == 0L || now - lastSpokenAt >= 4_000L) {
+                                    lastSpokenAt = now
+                                    speakDjMoment(radio, item, mediaId, due.last(), generation)
+                                }
                             }
                         }
                     }
@@ -1063,15 +1075,19 @@ class MusicService :
         val metadata = item.metadata ?: return
         val artist = metadata.artists.joinToString { it.name }
         val bpm = if (crossmixAnalysisInit) crossmixAnalysisRepository.cached(mediaId)?.bpm?.toInt() else null
-        val nextTitle = runCatching {
-            val index = player.nextMediaItemIndex
-            if (index != C.INDEX_UNSET && index in 0 until player.mediaItemCount) {
-                player.getMediaItemAt(index).metadata?.title
-            } else {
-                null
-            }
-        }.getOrNull()
-        val line = radio.config.persona.momentLine(kind, metadata.title, artist, bpm, nextTitle)
+        val line = if (kind == null) {
+            radio.lineFor(metadata.title, artist, bpm)
+        } else {
+            val nextTitle = runCatching {
+                val index = player.nextMediaItemIndex
+                if (index != C.INDEX_UNSET && index in 0 until player.mediaItemCount) {
+                    player.getMediaItemAt(index).metadata?.title
+                } else {
+                    null
+                }
+            }.getOrNull()
+            radio.config.persona.momentLine(kind, metadata.title, artist, bpm, nextTitle)
+        }
         publishDjLine(line)
         speakDjLine(line, radio, mediaId, generation, initialDelayMs = 0L)
     }
