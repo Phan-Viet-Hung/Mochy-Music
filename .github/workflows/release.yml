@@ -23,6 +23,7 @@ jobs:
   release:
     name: Build signed APKs
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     # forks never get the keys, and a build without them would be signed with a throwaway one
     if: github.repository == 'Phan-Viet-Hung/Mochy-Music'
     env:
@@ -65,8 +66,6 @@ jobs:
 
       - name: Set Up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-disabled: true
 
       - name: Put the signing key in place
         env:
@@ -134,7 +133,7 @@ jobs:
             esac
           done
           tasks="$tasks :modules:spotify-pack:compileMochyPack$packCap :modules:applemusic-pack:compileMochyPack$packCap :modules:navidrome-pack:compileMochyPack$packCap"
-          ./gradlew $tasks --no-configuration-cache --console=plain --warning-mode summary
+          ./gradlew $tasks --no-configuration-cache --max-workers=2 --console=plain --warning-mode summary
 
       - name: Check the APKs carry the right key
         run: |
