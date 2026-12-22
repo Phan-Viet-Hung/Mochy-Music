@@ -76,7 +76,7 @@ import com.mochyy.mochymusic.ui.component.sheetHandleRoom
 
 // editor
 
-// line by line lyrics editor with plain minute and second stamps, only the text is editable, and saving writes plain per line lrc so word timings are dropped and a later refetch can replace it
+// line by line lyrics editor with plain minute and second stamps, only the text is editable, and saving writes plain per line lrc so word timings are dropped and a later refetch can replace it. A song without lyrics (or plain lyrics) opens as one text box so the words can be written from scratch, and a timed lyric can still be switched to that box for a bulk edit
 @Composable
 fun LyricsEditorSheet(onDismiss: () -> Unit) {
     val playerConnection = LocalPlayerConnection.current ?: return
@@ -84,17 +84,31 @@ fun LyricsEditorSheet(onDismiss: () -> Unit) {
     val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
     val lyricsEntity by playerConnection.currentLyrics.collectAsState(initial = null)
 
-    val parsed = remember(lyricsEntity?.lyrics) {
+    val initialRaw = remember(lyricsEntity?.lyrics) {
         val raw = lyricsEntity?.lyrics
-        if (raw.isNullOrBlank() || raw == LYRICS_NOT_FOUND) {
-            emptyList()
-        } else {
-            LyricsUtils.parseLyricsCached(raw)
-        }
+        if (raw.isNullOrBlank() || raw == LYRICS_NOT_FOUND) "" else raw
     }
+    // a timed lyric is edited line by line, a plain or missing one as a whole text
+    var textMode by remember(initialRaw) {
+        val sync = LyricsUtils.syncKind(initialRaw)
+        mutableStateOf(
+            initialRaw.isBlank() ||
+                sync == LyricsUtils.SyncKind.NONE ||
+                sync == LyricsUtils.SyncKind.PLAIN
+        )
+    }
+    var rawDraft by remember(initialRaw) { mutableStateOf(initialRaw) }
 
-    // Editable copy, seeded once per song so typing is not undone by the database flow re-emitting.
+    // line mode parses its own source: switching back from the text box re-reads what was typed there
+    var lineSource by remember(initialRaw) { mutableStateOf(initialRaw) }
+    val parsed = remember(lineSource) {
+        if (lineSource.isBlank()) emptyList() else LyricsUtils.parseLyricsCached(lineSource)
+    }
+    val times = remember(parsed) { mutableStateListOf<Long>().apply { addAll(parsed.map { it.time }) } }
     val drafts = remember(parsed) { mutableStateListOf<String>().apply { addAll(parsed.map { it.text }) } }
+
+    val canSave = if (textMode) rawDraft.isNotBlank() else drafts.any { it.isNotBlank() }
+    val textLooksTimed = remember(rawDraft) { LrcStamp.containsMatchIn(rawDraft) }
 
     MenuSheetSurface(onDismiss = onDismiss) { _ ->
         val closeSheet = LocalMenuSheetClose.current
@@ -106,13 +120,13 @@ fun LyricsEditorSheet(onDismiss: () -> Unit) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = stringResource(R.string.ps_lyrics_edit_title),
+                    text = stringResource(if (initialRaw.isBlank()) R.string.ps_lyrics_write_title else R.string.ps_lyrics_edit_title),
                     color = Color.White,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f),
                 )
-                if (parsed.isNotEmpty()) {
+                if (canSave) {
                     Text(
                         text = stringResource(R.string.save),
                         color = Color.White,
@@ -124,10 +138,12 @@ fun LyricsEditorSheet(onDismiss: () -> Unit) {
                             .clickable {
                                 val id = mediaMetadata?.id
                                 if (id != null) {
-                                    viewModel.saveLyrics(
-                                        songId = id,
-                                        lyrics = buildLrc(parsed.map { it.time }, drafts),
-                                    )
+                                    val lyrics = if (textMode) {
+                                        rawDraft.trim()
+                                    } else {
+                                        buildLrc(times.toList(), drafts.toList())
+                                    }
+                                    if (lyrics.isNotBlank()) viewModel.saveLyrics(songId = id, lyrics = lyrics)
                                 }
                                 closeSheet()
                             }
@@ -138,13 +154,83 @@ fun LyricsEditorSheet(onDismiss: () -> Unit) {
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            if (parsed.isEmpty()) {
+            // the two modes: a timed lyric can be opened as one box, and a box with timestamps in it can go back to
+            // the per line editor. A plain box has no stamps to edit, so it stays in text mode
+            if (textMode && textLooksTimed) {
                 Text(
-                    text = stringResource(R.string.ps_lyrics_nothing_to_edit),
-                    color = Color(0xFF9A9A9A),
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(vertical = 24.dp),
+                    text = stringResource(R.string.ps_lyrics_edit_line_by_line),
+                    color = Color.White.copy(alpha = 0.8f),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .padding(bottom = 10.dp)
+                        .clickable {
+                            lineSource = rawDraft
+                            textMode = false
+                        },
                 )
+            } else if (!textMode) {
+                Text(
+                    text = stringResource(R.string.ps_lyrics_edit_as_text),
+                    color = Color.White.copy(alpha = 0.8f),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .padding(bottom = 10.dp)
+                        .clickable {
+                            // unsaved line edits are carried over instead of being dropped by the switch
+                            val edited = drafts.toList() != parsed.map { it.text }
+                            rawDraft = if (edited) buildLrc(times.toList(), drafts.toList()) else lineSource
+                            textMode = true
+                        },
+                )
+            }
+
+            if (textMode) {
+                if (initialRaw.isBlank() && rawDraft.isBlank()) {
+                    Text(
+                        text = stringResource(R.string.ps_lyrics_write_hint),
+                        color = Color(0xFF9A9A9A),
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(bottom = 10.dp),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(MenuRowSurface)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(14.dp)
+                    ) {
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            if (rawDraft.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.ps_lyrics_write_placeholder),
+                                    color = Color(0xFF8A8A8A),
+                                    fontSize = 14.sp,
+                                )
+                            }
+                            BasicTextField(
+                                value = rawDraft,
+                                onValueChange = { rawDraft = it },
+                                textStyle = TextStyle(
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    lineHeight = 21.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                cursorBrush = SolidColor(Color.White),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
             } else {
                 LazyColumn(
                     modifier = Modifier
@@ -156,7 +242,7 @@ fun LyricsEditorSheet(onDismiss: () -> Unit) {
                     itemsIndexed(parsed, key = { index, _ -> index }) { index, entry ->
                         Column(modifier = Modifier.padding(bottom = 14.dp)) {
                             Text(
-                                text = formatTimestamp(entry.time),
+                                text = formatTimestamp(times.getOrElse(index) { entry.time }),
                                 color = Color(0xFF8A8A8A),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -180,6 +266,9 @@ fun LyricsEditorSheet(onDismiss: () -> Unit) {
         }
     }
 }
+
+/** Any LRC line stamp, enough to know that the text box has timings worth editing per line. */
+private val LrcStamp = Regex("""\[\d{1,2}:\d{2}""")
 
 /** `83_400` -> `"1:23"`. The stored form is a bracketed LRC tag; this is the readable one. */
 internal fun formatTimestamp(millis: Long): String {
@@ -474,7 +563,9 @@ fun LyricsTranslationSheet(onDismiss: () -> Unit) {
     var picking by remember { mutableStateOf(false) }
     var pickingSource by remember { mutableStateOf(false) }
     var pickingEngine by remember { mutableStateOf(false) }
-    val (engine, setEngine) = rememberPreference(com.mochyy.mochymusic.constants.AiProviderKey, defaultValue = "OpenRouter")
+    val (savedEngine, setEngine) = rememberPreference(com.mochyy.mochymusic.constants.AiProviderKey, defaultValue = "")
+    val (engineKey) = rememberPreference(com.mochyy.mochymusic.constants.OpenRouterApiKey, defaultValue = "")
+    val engine = com.mochyy.mochymusic.api.TranslationProviders.effectiveProvider(savedEngine, engineKey)
 
     val status by LyricsTranslationHelper.status.collectAsState()
     val translationOn by LyricsTranslationHelper.translationOn.collectAsState()
@@ -834,9 +925,10 @@ private fun engineLabel(p: com.mochyy.mochymusic.api.TranslationProvider): Strin
 // which service translates, its key, model and address, how it translates and the listener's own wishes; everything the AI path reads, so nothing is stuck on english or one provider
 @Composable
 private fun TranslationEngineSection(onPickEngine: () -> Unit) {
-    val (engineId) = rememberPreference(com.mochyy.mochymusic.constants.AiProviderKey, defaultValue = "OpenRouter")
-    val engine = com.mochyy.mochymusic.api.TranslationProviders.of(engineId)
+    val (engineIdRaw) = rememberPreference(com.mochyy.mochymusic.constants.AiProviderKey, defaultValue = "")
     val (aiKey, setAiKey) = rememberPreference(com.mochyy.mochymusic.constants.OpenRouterApiKey, defaultValue = "")
+    val engineId = com.mochyy.mochymusic.api.TranslationProviders.effectiveProvider(engineIdRaw, aiKey)
+    val engine = com.mochyy.mochymusic.api.TranslationProviders.of(engineId)
     val (deeplKey, setDeeplKey) = rememberPreference(com.mochyy.mochymusic.constants.DeeplApiKey, defaultValue = "")
     val (model, setModel) = rememberPreference(com.mochyy.mochymusic.constants.OpenRouterModelKey, defaultValue = "")
     val (baseUrl, setBaseUrl) = rememberPreference(com.mochyy.mochymusic.constants.OpenRouterBaseUrlKey, defaultValue = "")

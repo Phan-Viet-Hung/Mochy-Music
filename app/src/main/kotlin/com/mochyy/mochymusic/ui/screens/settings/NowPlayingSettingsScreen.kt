@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,6 +37,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import com.mochyy.mochymusic.R
+import com.mochyy.mochymusic.constants.AiFallbackGroqKey
+import com.mochyy.mochymusic.constants.AiListenLanguagesKey
 import com.mochyy.mochymusic.constants.AiLyricsKey
 import com.mochyy.mochymusic.constants.AiProviderKey
 import com.mochyy.mochymusic.constants.AiSttModelKey
@@ -60,6 +64,7 @@ import com.mochyy.mochymusic.constants.VideoQualityKey
 import com.mochyy.mochymusic.constants.YouTubeCaptionTranslationKey
 import com.mochyy.mochymusic.constants.YtVideoBackgroundLyricsSyncKey
 import com.mochyy.mochymusic.floating.rememberFloatingLyricsSwitch
+import com.mochyy.mochymusic.lyrics.AiListenLanguages
 import com.mochyy.mochymusic.playback.islandLyricsSupported
 import com.mochyy.mochymusic.playback.rememberIslandLyricsSwitch
 import com.mochyy.mochymusic.ui.component.LocalZoomOutOverlayState
@@ -127,14 +132,19 @@ private fun badgeItems(): List<SettingsItem> {
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun lyricsItems(): List<SettingsItem> {
     val (youtubeTranslations, onYoutubeTranslationsChange) = rememberPreference(YouTubeCaptionTranslationKey, defaultValue = true)
     val (syncLyricsToVideo, onSyncLyricsToVideoChange) = rememberPreference(SyncLyricsToVideoKey, defaultValue = true)
     val (aiLyrics, onAiLyricsChange) = rememberPreference(AiLyricsKey, defaultValue = true)
     val (sttModel, onSttModelChange) = rememberPreference(AiSttModelKey, defaultValue = "")
-    val (aiProvider, onAiProviderChange) = rememberPreference(AiProviderKey, defaultValue = "OpenRouter")
+    val (aiProviderRaw, onAiProviderChange) = rememberPreference(AiProviderKey, defaultValue = "")
     val (aiKey, onAiKeyChange) = rememberPreference(com.mochyy.mochymusic.constants.OpenRouterApiKey, defaultValue = "")
+    val aiProvider = com.mochyy.mochymusic.api.TranslationProviders.effectiveProvider(aiProviderRaw, aiKey)
+    val (fallbackGroqKey, onFallbackGroqKeyChange) = rememberPreference(AiFallbackGroqKey, defaultValue = "")
+    val (listenLanguagesRaw, onListenLanguagesChange) = rememberPreference(AiListenLanguagesKey, defaultValue = AiListenLanguages.Default)
+    val listenLanguages = AiListenLanguages.parse(listenLanguagesRaw)
     val (romanizeAsMain, onRomanizeAsMainChange) = rememberPreference(LyricsRomanizeAsMainKey, defaultValue = false)
     val (highBloom, onHighBloomChange) = rememberPreference(LyricsHighBloomKey, defaultValue = true)
     val (softLight, onSoftLightChange) = rememberPreference(LyricsSoftLightKey, defaultValue = true)
@@ -216,6 +226,53 @@ private fun lyricsItems(): List<SettingsItem> {
                             }
                     }
                     Spacer(Modifier.height(12.dp))
+                    // the languages are picked by hand instead of letting the model guess: a Vietnamese cover of a
+                    // Chinese song, or an English title over Vietnamese singing, used to be heard in the wrong language
+                    Text(
+                        text = stringResource(R.string.settings_ai_voice_languages),
+                        color = Color.White.copy(alpha = 0.8f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = stringResource(R.string.settings_ai_voice_languages_desc),
+                        color = Color.White.copy(alpha = 0.55f),
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        AiListenLanguages.options.forEach { option ->
+                            val selected = option.code in listenLanguages
+                            Text(
+                                text = option.label,
+                                color = if (selected) Color.Black else Color.White.copy(alpha = 0.82f),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (selected) Color.White else Color.White.copy(alpha = 0.13f))
+                                    .clickable {
+                                        val updated = when {
+                                            !selected -> listenLanguages + option.code
+                                            // one language always stays picked: an empty pick would leave the model guessing
+                                            listenLanguages.size > 1 -> listenLanguages - option.code
+                                            else -> listenLanguages
+                                        }
+                                        if (updated != listenLanguages) {
+                                            onListenLanguagesChange(AiListenLanguages.serialize(updated))
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = aiKey,
                         onValueChange = { onAiKeyChange(it.trim()) },
@@ -250,6 +307,36 @@ private fun lyricsItems(): List<SettingsItem> {
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    // Gemini Transcribe 1 is the main listener; a second Groq key lets the same slice be heard there
+                    // when Gemini is rate-limited or out of daily requests, without touching the main provider setting
+                    if (aiProvider == "Gemini") {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = fallbackGroqKey,
+                            onValueChange = { onFallbackGroqKeyChange(it.trim()) },
+                            label = { Text(stringResource(R.string.settings_ai_voice_fallback_key)) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = stringResource(R.string.settings_ai_voice_fallback_desc),
+                            color = Color.White.copy(alpha = 0.55f),
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                        )
+                        if (fallbackGroqKey.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = stringResource(
+                                    R.string.settings_ai_voice_fallback_using,
+                                    com.mochyy.mochymusic.api.SpeechToText.defaultModel("Groq"),
+                                ),
+                                color = Color.White.copy(alpha = 0.55f),
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     Text(
                         text = stringResource(

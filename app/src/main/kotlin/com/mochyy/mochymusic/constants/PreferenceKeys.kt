@@ -1024,7 +1024,11 @@ val TranslateLyricsKey = booleanPreferencesKey("translateLyrics")
 val AiLyricsKey = booleanPreferencesKey("aiLyrics")
 // the speech-to-text model that hears the song itself, blank means the provider's own default
 val AiSttModelKey = stringPreferencesKey("aiSttModel")
+// the languages the listener expects, comma separated, Vietnamese by default
+val AiListenLanguagesKey = stringPreferencesKey("aiListenLanguages")
 val OpenRouterApiKey = stringPreferencesKey("openRouterApiKey")
+// the Groq key used only as a fallback listener when Gemini fails or its quota is spent
+val AiFallbackGroqKey = stringPreferencesKey("aiFallbackGroqKey")
 val AiProviderKey = stringPreferencesKey("aiProvider")
 val OpenRouterBaseUrlKey = stringPreferencesKey("openRouterBaseUrl")
 val OpenRouterModelKey = stringPreferencesKey("openRouterModel")

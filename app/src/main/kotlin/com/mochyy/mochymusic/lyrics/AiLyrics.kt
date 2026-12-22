@@ -11,6 +11,8 @@ import com.mochyy.mochymusic.api.OpenRouterService
 import com.mochyy.mochymusic.api.SpeechToText
 import com.mochyy.mochymusic.api.TranslationProviders
 import com.mochyy.mochymusic.backend.CatalogBackend
+import com.mochyy.mochymusic.constants.AiFallbackGroqKey
+import com.mochyy.mochymusic.constants.AiListenLanguagesKey
 import com.mochyy.mochymusic.constants.AiLyricsKey
 import com.mochyy.mochymusic.constants.AiProviderKey
 import com.mochyy.mochymusic.constants.AiSttModelKey
@@ -204,9 +206,11 @@ object AiLyrics {
         // the key and model are part of the miss key, so pasting a key in the settings is picked up on the next play
         // instead of waiting out the ten minute miss cache from the run that had no key
         val setup = listOf(
-            preferences[AiProviderKey] ?: "OpenRouter",
+            TranslationProviders.effectiveProvider(preferences[AiProviderKey], preferences[OpenRouterApiKey].orEmpty()),
             preferences[AiSttModelKey].orEmpty(),
             preferences[OpenRouterApiKey].orEmpty().hashCode().toString(),
+            preferences[AiListenLanguagesKey].orEmpty(),
+            preferences[AiFallbackGroqKey].orEmpty().hashCode().toString(),
         ).joinToString("|")
         val key = "${mediaMetadata.id}|${existing?.hashCode() ?: 0}|$setup"
         if (!force) {
@@ -355,7 +359,7 @@ object AiLyrics {
             fail(mediaMetadata.id, Failure.Reason.NoAudio)
             return Listening.Unavailable
         }
-        val providerId = preferences[AiProviderKey] ?: "OpenRouter"
+        val providerId = TranslationProviders.effectiveProvider(preferences[AiProviderKey], preferences[OpenRouterApiKey].orEmpty())
         val provider = TranslationProviders.of(providerId)
         // the key alone does not name a model: the provider picked for translation decides where the key is sent
         if (!provider.isAi || !SpeechToText.canListen(providerId)) {
@@ -371,9 +375,12 @@ object AiLyrics {
             TranslationProviders.chatUrl(providerId, preferences[OpenRouterBaseUrlKey].orEmpty()),
         )
         val model = SpeechToText.modelFor(providerId, preferences[AiSttModelKey].orEmpty())
+        val listenLanguages = AiListenLanguages.parse(preferences[AiListenLanguagesKey])
+        val fallback = SpeechToText.fallbackFor(providerId, preferences[AiFallbackGroqKey].orEmpty())
         // no text is sent as whisper's prompt: that field is a transcript continuation, not an instruction, and an
         // English sentence in it made the model answer Vietnamese singing in English or in the language of the
-        // library title. The audio alone is asked, and the language is corrected from what came back.
+        // library title. The audio alone is asked, with the picked languages as a hint, and the language is
+        // corrected from what came back.
         val metaText = listOf(
             mediaMetadata.title,
             mediaMetadata.artists.joinToString { it.name },
@@ -388,7 +395,10 @@ object AiLyrics {
         // Russian video title over a Vietnamese cover must not decide the language of the singing
         val vietnameseSong = metadataLanguage == "vi"
         val metadataLatin = metaText.any { it.isLetter() } && LyricsFinder.scriptFamily(metaText) == "latin"
-        val expectedScript = if (vietnameseSong) "latin" else null
+        // the picked languages decide the expected script; a mixed pick returns null so both scripts are kept
+        val expectedScript = AiListenLanguages.expectedScript(listenLanguages)
+        // a second hearing is always in Vietnamese, so it only makes sense when Vietnamese is one of the picks
+        val retryVietnamese = AiListenLanguages.includesVietnamese(listenLanguages)
 
         val reporter = Reporter(
             songId = mediaMetadata.id,
@@ -459,11 +469,13 @@ object AiLyrics {
                     endpoint = endpoint,
                     apiKey = apiKey,
                     model = model,
+                    languageHints = listenLanguages,
+                    fallback = fallback,
                 )
                 var result = outcome?.result
                 // a slice answered in a script this song cannot be in (or in another language while the song's own
                 // name is clearly Vietnamese) is heard again in Vietnamese; the better answer is kept
-                if (result != null &&
+                if (result != null && retryVietnamese &&
                     AiLyricsListenPolicy.needsSecondHearing(result, vietnameseSong, metadataLatin, expectedScript)
                 ) {
                     val retry = SpeechToText.transcribeOutcome(
@@ -473,6 +485,8 @@ object AiLyrics {
                         apiKey = apiKey,
                         model = model,
                         language = "vi",
+                        languageHints = listenLanguages,
+                        fallback = fallback,
                     )
                     val retryResult = retry?.result
                     if (retryResult != null && AiLyricsListenPolicy.answerText(retryResult).isNotBlank()) {
@@ -795,7 +809,7 @@ object AiLyrics {
 
         // 2. the chat model names the original song from the heard lines, then its official words are looked up by
         // that name and checked against the recording; the model's own copy is only used when no source has the song
-        val providerId = preferences[AiProviderKey] ?: "OpenRouter"
+        val providerId = TranslationProviders.effectiveProvider(preferences[AiProviderKey], preferences[OpenRouterApiKey].orEmpty())
         val provider = TranslationProviders.of(providerId)
         if (provider.isAi) {
             val apiKey = preferences[OpenRouterApiKey].orEmpty()
@@ -1312,7 +1326,7 @@ object AiLyrics {
         onProgress: ((processed: Int, total: Int) -> Unit)? = null,
     ): List<String>? {
         if (heardTexts.isEmpty()) return null
-        val providerId = preferences[AiProviderKey] ?: "OpenRouter"
+        val providerId = TranslationProviders.effectiveProvider(preferences[AiProviderKey], preferences[OpenRouterApiKey].orEmpty())
         val provider = TranslationProviders.of(providerId)
         if (!provider.isAi) return null
         val apiKey = preferences[OpenRouterApiKey].orEmpty()
@@ -1474,7 +1488,7 @@ object AiLyrics {
     private suspend fun cleanWithAi(context: Context, lines: List<TimedLine>): List<String>? {
         if (lines.isEmpty()) return null
         val preferences = context.dataStore.data.first()
-        val providerId = preferences[AiProviderKey] ?: "OpenRouter"
+        val providerId = TranslationProviders.effectiveProvider(preferences[AiProviderKey], preferences[OpenRouterApiKey].orEmpty())
         val provider = TranslationProviders.of(providerId)
         if (!provider.isAi) return null
         val apiKey = preferences[OpenRouterApiKey].orEmpty()

@@ -4,10 +4,12 @@ package com.mochyy.mochymusic.api
 
 import android.util.Base64
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.*
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -51,6 +53,14 @@ object SpeechToText {
     /** A heard slice, or the reason the provider would not hear it, so the page can say what went wrong. */
     class Outcome(val result: Result?, val error: String?)
 
+    /** A second provider tried with the same slice only when the primary one gave no answer at all. */
+    class Fallback(
+        val provider: String,
+        val endpoint: String,
+        val apiKey: String,
+        val model: String,
+    )
+
     private val client by lazy {
         OkHttpClient.Builder()
             .dispatcher(com.mochyy.mochymusic.utils.AppProxy.dispatcher)
@@ -63,7 +73,7 @@ object SpeechToText {
     private val JSON = "application/json; charset=utf-8".toMediaType()
 
     /** The providers that can actually hear a recording, in the order the settings row shows them. */
-    val listeningProviders = listOf("OpenRouter", "OpenAI", "Gemini", "Groq", "Mistral", "Custom")
+    val listeningProviders = listOf("Gemini", "Groq", "OpenRouter", "OpenAI", "Mistral", "Custom")
 
     fun canListen(provider: String): Boolean = provider in listeningProviders
 
@@ -77,9 +87,31 @@ object SpeechToText {
         "OpenRouter" -> "openai/whisper-large-v3"
         "Groq" -> "whisper-large-v3"
         "Mistral" -> "voxtral-mini-latest"
-        // gemini has no /audio/transcriptions endpoint; it hears through generateContent with the audio inline
-        "Gemini" -> "gemini-2.5-flash"
+        // gemini has no /audio/transcriptions endpoint; it hears through generateContent, and Gemini Transcribe 1
+        // returns per-word offsets directly instead of asking a chat model to invent times
+        "Gemini" -> "gemini-transcribe-1"
         else -> "whisper-1"
+    }
+
+    /** Whether a Gemini model name is one of the dedicated transcription models. */
+    fun isGeminiTranscribeModel(model: String): Boolean = model.contains("transcribe", ignoreCase = true)
+
+    /**
+     * The Groq listener used as a backup when Gemini fails or its quota is spent.
+     *
+     * Only a Gemini setup gets it, and only once a separate Groq key is saved, so a Groq key pasted for the main
+     * provider never changes how another provider behaves.
+     */
+    fun fallbackFor(provider: String, groqKey: String): Fallback? {
+        if (provider != "Gemini") return null
+        val key = groqKey.trim()
+        if (key.isBlank()) return null
+        return Fallback(
+            provider = "Groq",
+            endpoint = endpoint(TranslationProviders.chatUrl("Groq", "")),
+            apiKey = key,
+            model = defaultModel("Groq"),
+        )
     }
 
     /**
@@ -127,7 +159,12 @@ object SpeechToText {
         language: String? = null,
     ): Result? = transcribeOutcome(audio, format, endpoint, apiKey, model, prompt, language).result
 
-    /** The same call, keeping the provider's own error so the lyrics page can show why nothing was heard. */
+    /**
+     * The same call, keeping the provider's own error so the lyrics page can show why nothing was heard.
+     *
+     * [fallback] is only spent when the primary provider gave no answer at all for the slice; a slice the model heard
+     * and found silent is still a successful answer.
+     */
     suspend fun transcribeOutcome(
         audio: ByteArray,
         format: String,
@@ -136,24 +173,107 @@ object SpeechToText {
         model: String,
         prompt: String? = null,
         language: String? = null,
+        languageHints: List<String> = emptyList(),
+        fallback: Fallback? = null,
     ): Outcome = withContext(Dispatchers.IO) {
-        val url = endpoint.toHttpUrlOrNull() ?: return@withContext Outcome(null, "bad address")
-        if (!TranslationProviders.allowsUrl(url)) return@withContext Outcome(null, "blocked address")
-        if (audio.isEmpty() || model.isBlank()) return@withContext Outcome(null, "empty request")
+        transcribeWithFallback(
+            fallback = fallback,
+            primary = {
+                transcribePrimary(
+                    audio = audio,
+                    format = format,
+                    endpoint = endpoint,
+                    apiKey = apiKey,
+                    model = model,
+                    prompt = prompt,
+                    language = language,
+                    languageHints = languageHints,
+                    // a primary with a backup does not sit out every long backoff: the backup hears the slice sooner
+                    maxRounds = if (fallback != null) 2 else MaxTranscribeRounds,
+                )
+            },
+            secondary = { backup ->
+                transcribePrimary(
+                    audio = audio,
+                    format = format,
+                    endpoint = backup.endpoint,
+                    apiKey = backup.apiKey,
+                    model = backup.model,
+                    prompt = prompt,
+                    language = language,
+                    languageHints = languageHints,
+                    maxRounds = MaxTranscribeRounds,
+                )
+            },
+        )
+    }
+
+    /** Runs the backup only when the primary produced no result, and reports both reasons when both fail. */
+    internal suspend fun transcribeWithFallback(
+        fallback: Fallback?,
+        primary: suspend () -> Outcome,
+        secondary: suspend (Fallback) -> Outcome,
+    ): Outcome {
+        val first = try {
+            primary()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Outcome(null, e.message?.take(160) ?: "error")
+        }
+        if (first.result != null) return first
+        if (fallback == null || fallback.apiKey.isBlank() || fallback.endpoint.isBlank()) return first
+        val second = try {
+            secondary(fallback)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Outcome(null, e.message?.take(160) ?: "error")
+        }
+        if (second.result != null) return second
+        val firstError = first.error?.takeIf { it.isNotBlank() } ?: "no answer"
+        val secondError = second.error?.takeIf { it.isNotBlank() } ?: "no answer"
+        return Outcome(null, "$firstError · ${fallback.provider.ifBlank { "fallback" }}: $secondError")
+    }
+
+    private suspend fun transcribePrimary(
+        audio: ByteArray,
+        format: String,
+        endpoint: String,
+        apiKey: String,
+        model: String,
+        prompt: String?,
+        language: String?,
+        languageHints: List<String>,
+        maxRounds: Int,
+    ): Outcome {
+        val url = endpoint.toHttpUrlOrNull() ?: return Outcome(null, "bad address")
+        if (!TranslationProviders.allowsUrl(url)) return Outcome(null, "blocked address")
+        if (audio.isEmpty() || model.isBlank()) return Outcome(null, "empty request")
+
+        // a forced retry language wins over the list picked in the settings; whisper endpoints take one, so the
+        // first picked language is their hint while Gemini gets the whole list
+        val forced = language?.trim()?.takeIf { it.isNotBlank() }
+        val hints = if (forced != null) listOf(forced) else languageHints.map { it.trim() }.filter { it.isNotBlank() }
+        val whisperLanguage = forced ?: hints.firstOrNull()
 
         val encoded = Base64.encodeToString(audio, Base64.NO_WRAP)
         if (url.host.endsWith(GeminiHost)) {
-            return@withContext gemini(encoded, apiKey, model, endpoint, prompt, language)
+            return if (isGeminiTranscribeModel(model)) {
+                geminiTranscribe(encoded, format, apiKey, model, endpoint, hints, maxRounds)
+            } else {
+                gemini(encoded, apiKey, model, endpoint, prompt, hints, maxRounds)
+            }
         }
 
         // OpenRouter reads the base64 json shape, the OpenAI compatible providers read a form upload; the shape the
         // address is known for goes first and the other one after it, then without word times in case that is what
         // the model objects to
         val jsonAttempts = listOf(true, false).map { words ->
-            body(encoded, format, model, prompt, language, words).toRequestBody(JSON)
+            body(encoded, format, model, prompt, whisperLanguage, words).toRequestBody(JSON)
         }
         val formAttempts = listOf(true, false).map { words ->
-            multipart(audio, format, model, prompt, language, words)
+            multipart(audio, format, model, prompt, whisperLanguage, words)
         }
         val attempts = if (url.host.endsWith(OpenRouterHost)) jsonAttempts + formAttempts else formAttempts + jsonAttempts
         var error: String? = null
@@ -162,7 +282,7 @@ object SpeechToText {
         // a free tier answers 429 under load, especially on the per-minute window: wait the reset out instead of
         // losing the slice (and never let the caller save a partial lyric from the slices heard before it)
         var round = 0
-        while (round < MaxTranscribeRounds) {
+        while (round < maxRounds) {
             retryAfterMs = null
             for (requestBody in attempts) {
                 val reply = post(url.toString(), apiKey, requestBody, bearer = true)
@@ -173,7 +293,7 @@ object SpeechToText {
                     if (isBusyError(reply.error) || isPermanentProviderError(reply.error)) break
                     continue
                 }
-                parse(reply.body)?.let { return@withContext Outcome(it, null) }
+                parse(reply.body)?.let { return Outcome(it, null) }
                 error = "unreadable answer"
             }
             val wait = transcribeRetryDelayMs(error, retryAfterMs, round) ?: break
@@ -182,7 +302,7 @@ object SpeechToText {
             waited += wait
             round++
         }
-        Outcome(null, error ?: "no answer")
+        return Outcome(null, error ?: "no answer")
     }
 
     private fun body(
@@ -234,7 +354,8 @@ object SpeechToText {
         model: String,
         chatUrl: String,
         prompt: String?,
-        language: String?,
+        languages: List<String>,
+        maxRounds: Int,
     ): Outcome {
         val base = geminiBase(chatUrl) ?: return Outcome(null, "bad address")
         val name = model.removePrefix("models/")
@@ -250,7 +371,9 @@ object SpeechToText {
             appendLine("- start and end are seconds from the beginning of this audio clip.")
             appendLine("- Keep one word per entry, punctuation may stay attached.")
             appendLine("- If you cannot time each word, return segments instead: {\"segments\":[{\"text\":\"<line>\",\"start\":0.0,\"end\":0.0}]}")
-            if (!language.isNullOrBlank()) appendLine("- The words being sung are mainly in language: $language.")
+            if (languages.isNotEmpty()) {
+                appendLine("- The words being sung are mainly in: ${languages.joinToString(", ")}. Do not translate them.")
+            }
             if (!prompt.isNullOrBlank()) append("Title and artist hint: ").append(prompt.take(220))
         }
 
@@ -259,7 +382,7 @@ object SpeechToText {
         var retryAfterMs: Long? = null
         var waited = 0L
         var round = 0
-        while (round < MaxTranscribeRounds) {
+        while (round < maxRounds) {
             retryAfterMs = null
             for (structured in listOf(true, false)) {
                 val reply = post(url, apiKey, geminiBody(encoded, instruction, structured), bearer = false)
@@ -286,6 +409,206 @@ object SpeechToText {
         }
         return Outcome(null, error ?: "no answer")
     }
+
+    // Gemini Transcribe 1 answers with audioTranscription parts whose words carry their own start and end offsets
+    // ("0.100s"), so no chat model has to invent word times for the lyrics
+    private suspend fun geminiTranscribe(
+        encoded: String,
+        format: String,
+        apiKey: String,
+        model: String,
+        chatUrl: String,
+        languages: List<String>,
+        maxRounds: Int,
+    ): Outcome {
+        val base = geminiBase(chatUrl) ?: return Outcome(null, "bad address")
+        val name = model.removePrefix("models/")
+        val url = "$base/models/$name:generateContent"
+        val body = geminiTranscribeBody(encoded, format, languages).toRequestBody(JSON)
+        var error: String? = null
+        var retryAfterMs: Long? = null
+        var waited = 0L
+        var round = 0
+        while (round < maxRounds) {
+            retryAfterMs = null
+            var heard: Result? = null
+            val reply = post(url, apiKey, body, bearer = false)
+            if (reply.body == null) {
+                error = reply.error ?: error
+                retryAfterMs = reply.retryAfterMs
+            } else {
+                val answer = parseGeminiTranscribeResponse(reply.body)
+                if (answer.second != null) {
+                    error = answer.second
+                } else if (answer.first != null) {
+                    heard = answer.first
+                } else {
+                    error = "unreadable answer"
+                }
+            }
+            if (heard != null) return Outcome(heard, null)
+            val wait = transcribeRetryDelayMs(error, retryAfterMs, round) ?: break
+            if (waited + wait > MaxTranscribeTotalWaitMs) break
+            delay(wait)
+            waited += wait
+            round++
+        }
+        return Outcome(null, error ?: "no answer")
+    }
+
+    /** The generateContent body for Gemini Transcribe 1: the slice plus the picked language hints. */
+    internal fun geminiTranscribeBody(encoded: String, format: String, languages: List<String>): String =
+        buildJsonObject {
+            putJsonArray("contents") {
+                addJsonObject {
+                    put("role", "user")
+                    putJsonArray("parts") {
+                        addJsonObject {
+                            putJsonObject("inline_data") {
+                                put("mime_type", "audio/$format")
+                                put("data", encoded)
+                            }
+                        }
+                    }
+                }
+            }
+            putJsonObject("generationConfig") {
+                putJsonObject("audioTranscriptionConfig") {
+                    put("wordTimestamp", true)
+                    val codes = languages.mapNotNull { bcp47Language(it) }.distinct()
+                    if (codes.isNotEmpty()) {
+                        putJsonArray("languageCodes") { codes.forEach { add(it) } }
+                    }
+                }
+            }
+        }.toString()
+
+    /**
+     * The text and words of a Gemini Transcribe 1 answer, or the reason it refused.
+     *
+     * The API puts every spoken stretch in its own part, so the parts are merged into one transcript and one word
+     * list. An answer with no words still returns its text, and a slice where nothing was sung is an empty result,
+     * not a provider failure.
+     */
+    internal fun parseGeminiTranscribeResponse(raw: String): Pair<Result?, String?> {
+        val root = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull()
+            ?: return null to "unreadable answer"
+        root["error"]?.let { element ->
+            val message = (element as? JsonObject)?.get("message").jsonPrimitiveOrNull()?.contentOrNull
+                ?: element.jsonPrimitiveOrNull()?.contentOrNull
+            if (!message.isNullOrBlank()) return null to message.take(220)
+        }
+        root["promptFeedback"]?.let { element ->
+            val reason = (element as? JsonObject)?.get("blockReason").jsonPrimitiveOrNull()?.contentOrNull
+            if (!reason.isNullOrBlank()) return null to "blocked: $reason"
+        }
+        val parts = root["candidates"].jsonArrayOrNull()
+            ?.firstOrNull().jsonObjectOrNull()
+            ?.get("content").jsonObjectOrNull()
+            ?.get("parts").jsonArrayOrNull()
+            ?: return null to "no answer"
+
+        val words = ArrayList<Word>()
+        val texts = ArrayList<String>()
+        var language: String? = null
+        var sawTranscription = false
+        for (element in parts) {
+            val part = element.jsonObjectOrNull() ?: continue
+            val transcription = (part["audioTranscription"] ?: part["audio_transcription"]).jsonObjectOrNull()
+            if (transcription != null) {
+                sawTranscription = true
+                val text = transcription["text"].jsonPrimitiveOrNull()?.contentOrNull.orEmpty().trim()
+                if (text.isNotEmpty()) texts += text
+                if (language == null) {
+                    val code = (transcription["languageCode"] ?: transcription["language_code"])
+                        .jsonPrimitiveOrNull()?.contentOrNull
+                    if (!code.isNullOrBlank()) language = normalizeLanguageCode(code)
+                }
+                for (wordElement in transcription["words"].jsonArrayOrNull().orEmpty()) {
+                    val word = wordElement.jsonObjectOrNull() ?: continue
+                    val spoken = (word["word"] ?: word["text"]).jsonPrimitiveOrNull()?.contentOrNull.orEmpty().trim()
+                    if (spoken.isBlank()) continue
+                    val start = parseGeminiOffsetMs((word["startOffset"] ?: word["start_offset"]).jsonPrimitiveOrNull()?.contentOrNull)
+                    val end = parseGeminiOffsetMs((word["endOffset"] ?: word["end_offset"]).jsonPrimitiveOrNull()?.contentOrNull)
+                        .coerceAtLeast(start)
+                    words += Word(spoken, start, end)
+                }
+            } else {
+                val text = part["text"].jsonPrimitiveOrNull()?.contentOrNull.orEmpty().trim()
+                if (text.isNotEmpty()) texts += text
+            }
+        }
+        if (!sawTranscription && texts.isEmpty()) return null to "no answer"
+        val joined = texts.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+        if (joined.isNotBlank() && isSpokenJunk(joined)) {
+            return Result(language, emptyList(), emptyList()) to null
+        }
+        if (words.isNotEmpty() && isSpokenJunk(words.joinToString(" ") { it.text })) {
+            return Result(language, emptyList(), emptyList()) to null
+        }
+        if (words.isEmpty() && joined.isBlank()) {
+            return Result(language, emptyList(), emptyList()) to null
+        }
+        val plain = if (words.isEmpty()) listOf(Word(joined, 0L, 0L)) else emptyList()
+        return Result(
+            language = language,
+            words = words.ifEmpty { plain },
+            segments = emptyList(),
+        ) to null
+    }
+
+    /** `"0.100s"`, `"250ms"` or a bare number of seconds, all as milliseconds from the start of the slice. */
+    internal fun parseGeminiOffsetMs(raw: String?): Long {
+        val text = raw?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+        if (text.isEmpty()) return 0L
+        val millis = when {
+            text.endsWith("ms") -> text.dropLast(2).trim().toDoubleOrNull()
+            text.endsWith("s") -> text.dropLast(1).trim().toDoubleOrNull()?.times(1_000.0)
+            else -> text.toDoubleOrNull()?.times(1_000.0)
+        } ?: return 0L
+        return millis.toLong().coerceAtLeast(0L)
+    }
+
+    /** The BCP-47 code Gemini Transcribe 1 documents, so a two letter setting still names the right locale. */
+    private fun bcp47Language(code: String?): String? {
+        val raw = code?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+        if (raw.isBlank()) return null
+        if (raw.contains('-')) {
+            // the region part is written upper case: vi-vn and vi-VN are the same language and must not be sent twice
+            val parts = raw.split('-')
+            val normalized = listOf(parts.first()) + parts.drop(1).map { it.uppercase(java.util.Locale.ROOT) }
+            return normalized.joinToString("-")
+        }
+        return when (raw) {
+            "vi" -> "vi-VN"
+            "en" -> "en-US"
+            "zh" -> "zh-CN"
+            "ja" -> "ja-JP"
+            "ko" -> "ko-KR"
+            "fr" -> "fr-FR"
+            "es" -> "es-ES"
+            "pt" -> "pt-BR"
+            "de" -> "de-DE"
+            "it" -> "it-IT"
+            "ru" -> "ru-RU"
+            "th" -> "th-TH"
+            "id" -> "id-ID"
+            "ms" -> "ms-MY"
+            "tl" -> "fil-PH"
+            "tr" -> "tr-TR"
+            "ar" -> "ar-EG"
+            "hi" -> "hi-IN"
+            "nl" -> "nl-NL"
+            "pl" -> "pl-PL"
+            "uk" -> "uk-UA"
+            "sv" -> "sv-SE"
+            else -> raw
+        }
+    }
+
+    private fun JsonElement?.jsonObjectOrNull(): JsonObject? = this as? JsonObject
+    private fun JsonElement?.jsonArrayOrNull(): JsonArray? = this as? JsonArray
+    private fun JsonElement?.jsonPrimitiveOrNull(): JsonPrimitive? = this as? JsonPrimitive
 
     private fun geminiBase(chatUrl: String): String? {
         val trimmed = chatUrl.trim().trimEnd('/')

@@ -16,6 +16,22 @@ data class TranslationProvider(
 )
 
 object TranslationProviders {
+    /** The main AI provider now that Gemini has a dedicated transcription model. */
+    const val DefaultAiProvider = "Gemini"
+
+    /**
+     * The provider to use when the saved choice is blank.
+     *
+     * A saved choice always wins. An older install that never saved one but still holds an OpenRouter key keeps
+     * OpenRouter; a fresh install starts on Gemini, and a Google key works there even before the row is tapped.
+     */
+    fun effectiveProvider(saved: String?, aiKey: String): String {
+        val chosen = saved?.trim().orEmpty()
+        if (chosen.isNotEmpty()) return chosen
+        val key = aiKey.trim()
+        return if (key.startsWith("sk-or-")) "OpenRouter" else DefaultAiProvider
+    }
+
     val all = listOf(
         TranslationProvider("Google", "Google Translate", needsKey = false, isAi = false),
         TranslationProvider("DeepL", "DeepL", keyPage = "https://www.deepl.com/your-account/keys", isAi = false),

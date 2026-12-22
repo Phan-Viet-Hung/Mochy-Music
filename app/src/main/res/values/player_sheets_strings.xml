@@ -141,7 +141,12 @@
     <string name="ps_lang_yo">Yoruba</string>
     <string name="ps_lang_zu">Zulu</string>
     <string name="ps_lyrics_edit_title">Edit lyrics</string>
+    <string name="ps_lyrics_write_title">Write lyrics</string>
     <string name="ps_lyrics_nothing_to_edit">No lyrics to edit for this song.</string>
+    <string name="ps_lyrics_write_hint">This song has no lyrics yet. Write them below and save.</string>
+    <string name="ps_lyrics_write_placeholder">Write the lyrics here, one line per row…</string>
+    <string name="ps_lyrics_edit_as_text">Edit as text</string>
+    <string name="ps_lyrics_edit_line_by_line">Edit line by line</string>
     <string name="ps_lyrics_provider_title">Lyrics Provider</string>
     <string name="ps_lyrics_in_use">In use</string>
     <string name="ps_lyrics_word_synced">Word synced</string>

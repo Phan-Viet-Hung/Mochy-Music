@@ -23,6 +23,11 @@
     <string name="settings_ai_voice_key">Khóa API của nhà cung cấp AI</string>
     <string name="settings_ai_voice_model">Mô hình speech-to-text (để trống dùng mặc định)</string>
     <string name="settings_ai_voice_provider">Nhà cung cấp nghe nhạc</string>
+    <string name="settings_ai_voice_languages">Ngôn ngữ AI nghe nhạc</string>
+    <string name="settings_ai_voice_languages_desc">Chọn một hoặc nhiều ngôn ngữ, mặc định là Tiếng Việt. Gemini Transcribe nhận tất cả ngôn ngữ đã chọn, các nhà cung cấp kiểu Whisper dùng ngôn ngữ đầu tiên; lời hát không bị dịch.</string>
+    <string name="settings_ai_voice_fallback_key">Khóa API Groq (dự phòng khi Gemini lỗi)</string>
+    <string name="settings_ai_voice_fallback_desc">Không bắt buộc, tách riêng khỏi khóa ở trên. Khi Gemini bị giới hạn lượt hoặc lỗi, cùng đoạn nhạc sẽ được Groq nghe; cài đặt nhà cung cấp chính không đổi.</string>
+    <string name="settings_ai_voice_fallback_using">Dự phòng: Groq · %1$s</string>
     <string name="settings_ai_voice_using">Đang dùng: %1$s · %2$s</string>
     <string name="settings_ai_voice_saved">Lưu ngay khi nhập, không cần khởi động lại. Lần nghe sau dùng khóa mới.</string>
     <string name="settings_ai_voice_key_google">Khóa này giống khóa Google Gemini. Hãy chọn Google Gemini ở trên.</string>

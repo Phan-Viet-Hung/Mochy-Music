@@ -4,6 +4,7 @@ package com.mochyy.mochymusic.utils
 
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import com.mochyy.mochymusic.constants.AiFallbackGroqKey
 import com.mochyy.mochymusic.constants.AuthUserKey
 import com.mochyy.mochymusic.constants.DataSyncIdKey
 import com.mochyy.mochymusic.constants.PageIdKey
@@ -77,6 +78,7 @@ class SecretPreferences(private val raw: DataStore<Preferences>) : DataStore<Pre
             LibreFmSessionKey,
             ListenBrainzTokenKey,
             OpenRouterApiKey,
+            AiFallbackGroqKey,
             DeeplApiKey,
             DjVoiceOpenAiKey,
             DjVoiceGeminiKey,

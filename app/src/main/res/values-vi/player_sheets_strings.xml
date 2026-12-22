@@ -138,7 +138,12 @@
     <string name="ps_lang_yo">Tiếng Yoruba</string>
     <string name="ps_lang_zu">Tiếng Zulu</string>
     <string name="ps_lyrics_edit_title">Sửa lời bài hát</string>
+    <string name="ps_lyrics_write_title">Viết lời bài hát</string>
     <string name="ps_lyrics_nothing_to_edit">Bài hát này chưa có lời để sửa.</string>
+    <string name="ps_lyrics_write_hint">Bài hát này chưa có lời. Viết lời bên dưới rồi lưu.</string>
+    <string name="ps_lyrics_write_placeholder">Viết lời bài hát ở đây, mỗi dòng một câu…</string>
+    <string name="ps_lyrics_edit_as_text">Sửa toàn bộ</string>
+    <string name="ps_lyrics_edit_line_by_line">Sửa từng dòng</string>
     <string name="ps_lyrics_provider_title">Nguồn lời bài hát</string>
     <string name="ps_lyrics_in_use">Đang dùng</string>
     <string name="ps_lyrics_word_synced">Đồng bộ theo từ</string>

@@ -75,8 +75,9 @@ fun LyricsReadings(
     val (translateSessionWide) = rememberPreference(TranslateLyricsKey, defaultValue = false)
     val translationOn by LyricsTranslationHelper.translationOn.collectAsState()
 
-    val (aiProvider) = rememberPreference(AiProviderKey, defaultValue = "OpenRouter")
+    val (savedAiProvider) = rememberPreference(AiProviderKey, defaultValue = "")
     val (openRouterKey) = rememberPreference(OpenRouterApiKey, defaultValue = "")
+    val aiProvider = com.mochyy.mochymusic.api.TranslationProviders.effectiveProvider(savedAiProvider, openRouterKey)
     val (openRouterBaseUrl) = rememberPreference(
         OpenRouterBaseUrlKey,
         defaultValue = "https://openrouter.ai/api/v1",

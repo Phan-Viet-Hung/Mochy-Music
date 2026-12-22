@@ -24,6 +24,11 @@
     <string name="settings_ai_voice_key">AI provider API key</string>
     <string name="settings_ai_voice_model">Speech-to-text model (blank for the default)</string>
     <string name="settings_ai_voice_provider">Listening provider</string>
+    <string name="settings_ai_voice_languages">Languages the AI listens for</string>
+    <string name="settings_ai_voice_languages_desc">Pick one or more, Vietnamese by default. Gemini Transcribe receives every picked language, Whisper-style providers get the first one, and the words are never translated.</string>
+    <string name="settings_ai_voice_fallback_key">Groq API key (backup when Gemini fails)</string>
+    <string name="settings_ai_voice_fallback_desc">Optional and separate from the key above. When Gemini is rate-limited or errors, the same audio slice is heard by Groq; it never changes the main listening provider.</string>
+    <string name="settings_ai_voice_fallback_using">Backup: Groq · %1$s</string>
     <string name="settings_ai_voice_using">Using: %1$s · %2$s</string>
     <string name="settings_ai_voice_saved">Saved as you type, no restart needed. The next listen uses the new key.</string>
     <string name="settings_ai_voice_key_google">This looks like a Google Gemini key. Pick Google Gemini above.</string>

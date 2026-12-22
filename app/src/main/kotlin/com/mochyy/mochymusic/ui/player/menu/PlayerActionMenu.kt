@@ -435,6 +435,16 @@ fun PlayerActionMenu(
                     )
 
                     Spacer(modifier = Modifier.height(SectionGap))
+                } else {
+                    // the lyrics page has its own big edit card; every other player still needs a way to write or fix
+                    // the lyrics, including a song that has none yet
+                    MenuRow(
+                        icon = R.drawable.edit,
+                        title = stringResource(R.string.edit_lyrics),
+                        enabled = currentMetadata != null,
+                        onClick = { showLyricsEditor = true },
+                    )
+                    Spacer(modifier = Modifier.height(SectionGap))
                 }
 
                 // what people open this menu for most, as a two by two grid of big cards
